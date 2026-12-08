@@ -1,6 +1,7 @@
 """Opt-in real browser and model-wire integration, with no real model charges."""
 
 from collections import Counter
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -8,7 +9,7 @@ import threading
 
 import pytest
 
-from e2e_web import CacheConfig, ChatCompletionsExecutor, E2EError, FunctionExecutor, ReplayStale, Secret, StepTimeout, Web
+from e2e_web import AgentConfig, CacheConfig, ChatCompletionsExecutor, E2EError, FunctionExecutor, ReplayStale, Secret, StepTimeout, Web
 
 pytestmark = [pytest.mark.browser, pytest.mark.skipif(os.getenv("E2E_WEB_BROWSER_TESTS") != "1", reason="set E2E_WEB_BROWSER_TESTS=1")]
 
@@ -30,6 +31,7 @@ document.querySelector('#dialog').onclick=()=>alert('confirm');
 @pytest.fixture
 def server():
     calls = Counter()
+    release_stream = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         """Own a test website and a compatible model stub."""
@@ -43,6 +45,14 @@ def server():
                 self.end_headers()
                 self.wfile.write(b"download evidence")
                 return
+            elif self.path == "/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b"data: open\n\n")
+                self.wfile.flush()
+                release_stream.wait(3)
+                return
             elif self.path == "/popup":
                 body = '<h1>Detail</h1>'
             else:
@@ -54,12 +64,13 @@ def server():
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            request = json.loads(body["messages"][-1]["content"])
+            turns = [json.loads(message["content"]) for message in body["messages"] if message["role"] == "user"]
+            request = turns[-1]
             kind = request["kind"]
             calls[kind] += 1
             if kind == "act":
-                index = len(request["history"])
-                actions = request["params"]["actions"]
+                index = sum("action" in entry for turn in turns for entry in turn.get("history", []))
+                actions = turns[0]["params"]["actions"]
                 answer = {"action": actions[index]} if index < len(actions) else {"done": True, "summary": "task complete"}
             elif kind == "assert":
                 answer = {"passed": request["params"].get("expected", "Saved") in json.dumps(request["observation"]), "reason": "visible status"}
@@ -78,6 +89,7 @@ def server():
     thread = threading.Thread(target=http.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{http.server_port}", calls
+    release_stream.set()
     http.shutdown()
     http.server_close()
     thread.join(timeout=2)
@@ -87,6 +99,192 @@ def server():
 def host():
     with Web() as host:
         yield host
+
+
+@contextmanager
+def _cdp_chromium(profile):
+    import subprocess
+    import time
+
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as driver:
+        chromium = driver.chromium.executable_path
+    profile.mkdir()
+    devtools = profile / "DevToolsActivePort"
+
+    with subprocess.Popen([chromium, "--headless", "--remote-debugging-port=0",
+                           "--remote-debugging-address=127.0.0.1", "--no-first-run",
+                           "--no-default-browser-check", "--disable-dev-shm-usage", "--no-sandbox",
+                           f"--user-data-dir={profile}", "about:blank"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+        try:
+            end = time.monotonic() + 10
+            while not devtools.exists() and process.poll() is None and time.monotonic() < end:
+                time.sleep(0.05)
+            port = int(devtools.read_text().splitlines()[0])
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def test_session_scoped_provider_leases_are_released_independently(tmp_path):
+    with (_cdp_chromium(tmp_path / "first") as first, _cdp_chromium(tmp_path / "second") as second):
+        leases = iter((("first", first), ("invalid", ""), ("second", second)))
+        events = []
+
+        @contextmanager
+        def provider():
+            key, endpoint = next(leases)
+            events.append(f"acquire {key}")
+            try:
+                yield endpoint
+            finally:
+                events.append(f"release {key}")
+
+        with Web(provider=provider, provider_scope="session") as web:
+            assert events == []
+            with web.session(name="first", app_identity="app") as a:
+                a.page.set_content("<h1>First lease</h1>")
+                with pytest.raises(E2EError, match="provider lease requires a CDP endpoint"):
+                    web.session(name="invalid", app_identity="app")
+                with web.session(name="second", app_identity="app") as b:
+                    b.page.set_content("<h1>Second lease</h1>")
+                    assert b.page.context.browser is not a.page.context.browser
+                assert a.page.locator("h1").inner_text() == "First lease"
+                assert events == ["acquire first", "acquire invalid", "release invalid", "acquire second", "release second"]
+            assert events[-1] == "release first"
+
+
+def test_persistent_cdp_recovers_the_original_page_and_rejects_another_browser(tmp_path):
+    with (_cdp_chromium(tmp_path / "original") as endpoint,
+          _cdp_chromium(tmp_path / "different") as different):
+        destination = different
+        with Web(cdp_url=endpoint, reconnect_endpoint=lambda timeout: destination) as web:
+            with web.session(name="persistent", app_identity="app", cache=CacheConfig(mode="off")) as s:
+                s.page.set_content("<button onclick='this.disabled = true'>Original</button><input type=password>")
+                assert s.engine.screenshot(timeout=3).startswith(b"\x89PNG")
+                view = s.observe()
+                node = next(node for node in view["nodes"] if node["name"] == "Original")
+                old_ref = dict(by="ref", value=node["id"], observation=view["id"])
+                original_page = s.page
+                web._browser.close()
+
+                with pytest.raises(E2EError, match="different browser context"):
+                    s.reconnect(timeout=6)
+                assert not web._browser.is_connected()
+                destination = endpoint
+                s.reconnect(timeout=6)
+                assert s.page is not original_page
+                assert s.engine.screenshot(timeout=3).startswith(b"\x89PNG")
+                with pytest.raises(E2EError, match="NODE_STALE"):
+                    s.engine.perform(dict(op="click", target=old_ref), timeout=1)
+                s.page.get_by_role("button", name="Original").click()
+                s.expect(s.page.get_by_role("button", name="Original")).to_be_disabled()
+                replacement = s.page.context.new_page()
+                replacement.set_content("<button>Original</button>")
+                s.page.close()
+                web._browser.close()
+                with pytest.raises(E2EError, match="original browser page is unavailable"):
+                    s.reconnect(timeout=6)
+
+
+def test_cdp_recovers_an_interrupted_observation_with_the_active_tab(tmp_path, monkeypatch):
+    with _cdp_chromium(tmp_path / 'observe') as endpoint, Web(cdp_url=endpoint, reconnect_endpoint=endpoint) as web:
+        with web.session(name='recover-observation', app_identity='app', cache=CacheConfig(mode='off')) as s:
+            s.page.set_content('<button>Initial tab</button>')
+            popup = s.page.context.new_page()
+            popup.set_content('<button>Active tab</button>')
+            s.engine.perform(dict(op='switch_tab', tab=2), timeout=3)
+            popup.set_viewport_size({'width': 510, 'height': 400})
+            first = s.observe()
+            observe = s.engine.observe
+
+            def drop_once(*, timeout):
+                monkeypatch.setattr(s.engine, 'observe', observe)
+                web._browser.close()
+                return observe(timeout=timeout)
+
+            monkeypatch.setattr(s.engine, 'observe', drop_once)
+            recovered = s.observe(timeout=8)
+            assert s.page is not popup and recovered['id'] != first['id']
+            assert recovered['active_tab'] == 2 and recovered['tab_count'] == 2
+            assert recovered['viewport'] == {'width': 510, 'height': 400}
+            assert 'Active tab' in recovered['tree'] and 'Initial tab' not in recovered['tree']
+
+
+@pytest.mark.parametrize('drop', ['before', 'after'])
+def test_cdp_act_recovers_without_redispatching_an_uncertain_click(tmp_path, monkeypatch, drop):
+    from e2e_web import FunctionExecutor
+
+    def decide(request, *, timeout):
+        view = request['observation']
+        node = next(node for node in view['nodes'] if node['name'] == 'Submit')
+        if not request['history']:
+            if drop == 'before':
+                web._browser.close()
+        else:
+            last = request['history'][-1]
+            if drop == 'after':
+                assert last['error']['code'] == 'ACTION_MAY_HAVE_COMMITTED' and 'dispatched' not in last
+                assert 'Submitted once' in view['tree']
+                return {'done': True}
+            assert last['error']['code'] == 'NODE_STALE' and last['dispatched'] is False
+        return {'action': dict(op='click', target=dict(by='ref', value=node['id'], observation=view['id']))}
+
+    with _cdp_chromium(tmp_path / drop) as endpoint, Web(cdp_url=endpoint, reconnect_endpoint=endpoint) as web:
+        with web.session(name='recover-action', app_identity='app', executor=FunctionExecutor(decide),
+                         cache=CacheConfig(mode='off')) as s:
+            s.page.set_content('''<button onclick="window.count = (window.count || 0) + 1;
+                document.querySelector('output').value = window.count === 1 ? 'Submitted once' : 'Duplicate'">Submit</button>
+                <output></output>''')
+            if drop == 'after':
+                perform = s.engine._perform
+
+                def drop_after_input(*args, **kwargs):
+                    perform(*args, **kwargs)
+                    web._browser.close()
+                    raise E2EError('ACTION_FAILED', 'connection lost while waiting for the response')
+
+                monkeypatch.setattr(s.engine, '_perform', drop_after_input)
+                result = s.agent.act('Submit once', timeout=10)
+            else:
+                result = s.agent.act_once('Submit once', timeout=10)
+            assert result.model_calls == 2 and result.actions == 1
+            assert s.page.evaluate('window.count') == 1
+
+
+def test_cdp_strict_replay_stops_after_an_uncertain_submission(tmp_path, monkeypatch):
+    from e2e_web import FunctionExecutor, ReplayStale
+
+    cache_dir = tmp_path / 'cache'
+    markup = '''<button onclick="window.count = (window.count || 0) + 1;
+        document.querySelector('output').value = 'Submitted ' + window.count">Submit</button><output></output>'''
+    for replay in (False, True):
+        with _cdp_chromium(tmp_path / ('replay' if replay else 'record')) as endpoint:
+            with Web(cdp_url=endpoint, reconnect_endpoint=endpoint) as web:
+                model = FunctionExecutor(lambda *args, **kwargs: {'action': dict(op='click', target=target('button', 'Submit'))})
+                cache = CacheConfig(directory=cache_dir, mode='read-only' if replay else 'read-write', strict=replay)
+                with web.session(name='replay-disconnect', app_identity='app', cache=cache,
+                                 executor=None if replay else model) as s:
+                    s.page.set_content(markup)
+                    if not replay:
+                        s.agent.act_once('Submit once', timeout=8)
+                        s.expect(s.page.locator('output')).to_have_text('Submitted 1')
+                        continue
+                    perform = s.engine._perform
+
+                    def drop_after_submit(*args, **kwargs):
+                        perform(*args, **kwargs)
+                        web._browser.close()
+                        raise E2EError('ACTION_FAILED', 'CDP reply interrupted')
+
+                    monkeypatch.setattr(s.engine, '_perform', drop_after_submit)
+                    with pytest.raises(ReplayStale, match='may have committed'):
+                        s.agent.act_once('Submit once', timeout=8)
+                    assert s.page.evaluate('window.count') == 1
+                    assert s.steps[-1].model_calls == 0
 
 
 def target(role, name, **kwargs):
@@ -272,10 +470,31 @@ def test_popup_from_borrowed_page_closes_only_the_popup_and_times_out_once(host,
     assert not opener.is_closed()
 
 
+def test_saved_session_state_seeds_and_restores_an_app_context(host, server):
+    url, _ = server
+    secret = Secret("cart", "state-private-value")
+    with host.session(name="save", app_identity="cart", base_url=url, secrets=(secret,)) as original:
+        original.goto(url)
+        original.page.evaluate("(value) => localStorage.setItem('cart', value)", secret.value)
+        state = original.save_state(expires_in=60, timeout=2)
+
+    with pytest.raises(E2EError, match="SESSION_MISMATCH"):
+        host.session(name="wrong app", app_identity="other", storage_state=state)
+
+    with host.session(name="reuse", app_identity="cart", storage_state=state) as restored:
+        restored.goto(url)
+        assert restored.page.evaluate("localStorage.getItem('cart')") == secret.value
+        assert restored.evaluate("localStorage.getItem('cart')") == "<secret:cart>"
+        restored.page.evaluate("localStorage.clear()")
+        restored.restore_state(state, timeout=2)
+        restored.goto(url)
+        assert restored.page.evaluate("localStorage.getItem('cart')") == secret.value
+
+
 def test_nested_frames_and_context_init_scripts(host, server, tmp_path):
     url, _ = server
     script = tmp_path / "init.js"
-    script.write_text("window.fromFile = 'initialized';")
+    script.write_text("window.fromFile = window.fromSource ? 'initialized' : 'out-of-order';")
     with host.session(name="nested", app_identity="app", cache=CacheConfig(mode="off"),
                       init_scripts=("window.fromSource = true;", script)) as session:
         session.page.goto(url)
@@ -330,3 +549,82 @@ def test_password_secret_replay_reauthorizes_sink(host, tmp_path):
                     session.agent.act("Fill password", {"password": secret})
                 assert len(calls) == before
                 assert session.page.get_by_label("Credential").input_value() == ""
+
+
+def test_streaming_response_returns_headers_before_the_body_deadline(host, server):
+    url, _ = server
+    with host.session(name="stream-body", app_identity="app", base_url=url,
+                      agent=AgentConfig(action_timeout=0.5)) as s:
+        s.goto("/")
+        s.evaluate("() => { setTimeout(() => fetch('/stream'), 40) }")
+        response = s.wait_for_response("**/stream", timeout=0.5)
+        assert response.status == 200 and response.headers["content-type"] == "text/event-stream"
+        with pytest.raises(StepTimeout):
+            response.body()
+        s.set_default_timeout(4)
+        assert response.body() == b"data: open\n\n"
+        assert s.evaluate("() => 42") == 42
+
+
+def test_session_default_timeout_controls_browser_reads(host):
+    with host.session(name="default-timeout", app_identity="app") as s:
+        assert s.platform == "web"
+        s.set_default_timeout(0.1)
+        with pytest.raises(StepTimeout):
+            s.evaluate("() => new Promise(resolve => setTimeout(resolve, 300))")
+        assert s.evaluate("() => new Promise(resolve => setTimeout(() => resolve(42), 140))", timeout=1) == 42
+        assert s.tab().title(timeout=1) == ""
+
+
+def test_remote_download_reader_receives_browser_path(host, server, tmp_path):
+    from pathlib import Path
+
+    url, _ = server
+    remote = tmp_path / "browser"
+    remote.mkdir()
+    reads = []
+    def remote_read(path, suggested):
+        reads.append((Path(path).parent, suggested))
+        return Path(path).read_bytes()
+
+    with host.session(name="remote-download", app_identity="app", base_url=url,
+                      remote_dir=str(remote), remote_read=remote_read) as s:
+        s.goto("/")
+        download = s.wait_for_download(lambda: s.page.get_by_role("link", name="Download").click(),
+                                       directory=tmp_path / "local")
+        assert download.absolute_path.read_bytes() == b"download evidence"
+    assert reads == [(remote, "sample.txt")]
+
+
+def test_a_failed_download_batch_removes_only_its_own_files(host, server, tmp_path, monkeypatch):
+    from playwright.sync_api import Download
+    import e2e_web.browser as browser_module
+
+    save_failure = browser_module._bounded_playwright
+    checks = 0
+
+    def fail_the_second_download(obj, method, *args, end):
+        nonlocal checks
+        if isinstance(obj, Download) and method == "failure":
+            checks += 1
+            if checks == 2:
+                assert (tmp_path / "002-sample.txt").read_bytes() == b"download evidence"
+                return "transfer interrupted"
+        return save_failure(obj, method, *args, end=end)
+
+    monkeypatch.setattr(browser_module, "_bounded_playwright", fail_the_second_download)
+    previous = tmp_path / "001-sample.txt"
+    previous.write_bytes(b"previous download")
+    url, _ = server
+    with host.session(name="failed-download", app_identity="app", base_url=url) as s:
+        s.goto("/")
+        link = s.page.get_by_role("link", name="Download")
+
+        def download_twice():
+            link.click()
+            link.click()
+
+        with pytest.raises(E2EError, match="transfer interrupted"):
+            s.wait_for_downloads(download_twice, count=2, directory=tmp_path)
+    assert list(tmp_path.iterdir()) == [previous]
+    assert previous.read_bytes() == b"previous download"

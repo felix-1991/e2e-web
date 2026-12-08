@@ -1,18 +1,19 @@
 """Public configuration, result objects and integration protocols."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 from typing import Any, Callable, Literal, Protocol
 
-VisionMode = bool | Literal['on_demand']
+VisionMode = bool | Literal['on_demand', 'only']
 
 
 class Executor(Protocol):
     """Decision seam: observe/action logic remains owned by the harness."""
 
     def complete(self, request: dict[str, Any], *, timeout: float) -> dict[str, Any]:
-        """Return one action, verdict or extraction under the remaining timeout."""
+        """Return actions, a verdict or an extraction under the remaining timeout."""
         ...
 
 
@@ -55,8 +56,8 @@ class AgentConfig:
     # One browser operation gets its own budget, so a control that never becomes
     # actionable is reported to the model instead of ending the step.
     action_timeout: float = 20
-    # When set, the harness trims every observation to fit this model context,
-    # whatever executor is configured. Measured as UTF-8 bytes, an upper bound.
+    # Bounds model input using a UTF-8 and image-size estimate. The built-in
+    # browser adapter applies it after compacting the observation.
     max_input_tokens: int | None = None
     # A built-in Chat Completions executor keeps one conversation per step and
     # sends screen differences after the first look. Disable for a provider or
@@ -90,6 +91,14 @@ class Unique:
 
     value: str
 
+    def __post_init__(self) -> None:
+        from .errors import E2EError
+
+        if not isinstance(self.value, str) or not self.value.strip():
+            raise E2EError("INVALID_ARGUMENT", "Unique value must be a non-empty, non-whitespace string")
+        if "{{e2e_unique:" in self.value:
+            raise E2EError("INVALID_ARGUMENT", "Unique value must not contain the template marker prefix")
+
 
 @dataclass
 class ActResult:
@@ -99,6 +108,15 @@ class ActResult:
     actions: int
     model_calls: int
     cache: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class StepTurn:
+    """One bounded model turn in a step's diagnostics."""
+
+    index: int
+    calls: tuple[str, ...]
+    outcome: str
 
 
 @dataclass
@@ -116,17 +134,53 @@ class StepRecord:
     error: dict[str, str] | None = None
     explanation: str = ""
     model_usage: dict[str, Any] = field(default_factory=dict)
+    app_log: list[dict[str, str]] = field(default_factory=list)
+    reasoning: str = ""
+    events: list[dict[str, Any]] = field(default_factory=list)
+    screenshot: str | None = None
+    turns: list[StepTurn] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DownloadedFile:
+    """One saved download captured by ``session.wait_for_download(s)``."""
+
+    path: str
+    absolute_path: Path
+    suggested_filename: str
+
+
+@dataclass(frozen=True)
+class VideoSegment:
+    """One finalized browser video and the UTC instant its capture began."""
+
+    path: Path | None
+    started_at: str
+    url: str | None = None
+    media_type: str | None = None
+
+
+@dataclass(frozen=True)
+class BrowserLease:
+    """Exclusive remote CDP lease yielded by a browser provider."""
+
+    endpoint: str
+    headers: Mapping[str, str] = field(default_factory=dict)
+    reconnect_endpoint: str | Callable[[float], Any] | None = None
+    persistent: bool = False
+    id: str | None = None
 
 
 @dataclass(frozen=True)
 class Tool:
-    """Trusted project tool; mutations spend the action budget and disable recording."""
+    """Trusted project tool; mutations spend the action budget and end a recorded prefix."""
 
     name: str
     description: str
     schema: dict[str, Any]
-    handler: Callable[[dict[str, Any]], Any]
+    handler: Callable[..., Any]
     mutates: bool = False
+    platforms: tuple[str, ...] | None = None
 
 
 class Engine(Protocol):

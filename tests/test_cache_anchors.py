@@ -2,7 +2,7 @@
 
 import pytest
 
-from e2e_web.cache import delta, matches_end, route
+from e2e_web.cache import delta, delta_evidenced, input_targets, matches_end, route
 
 
 def observation(*lines, frames=()):
@@ -62,6 +62,7 @@ def test_selection_delta_is_bound_to_its_native_control():
 @pytest.mark.parametrize(("owner", "child", "state"), [
     ("listbox", "option", "selected"), ("radiogroup", "radio", "checked"),
     ("tablist", "tab", "selected"), ("menu", "menuitemcheckbox", "checked"),
+    ("group", "checkbox", "checked"), ("form", "checkbox", "checked"),
 ])
 def test_composite_state_delta_requires_the_same_owner(owner, child, state):
     def view(selected):
@@ -110,3 +111,49 @@ def test_checkbox_delta_is_bound_to_table_row():
 
     trace = end_recording(view(None), view('Alice'))
     assert not matches_end(trace, view(None), view('Bob'))
+
+
+def test_nested_select_keeps_row_scope_and_its_echo_is_not_a_commit():
+    def view(first, second):
+        return observation(*(line for name, selected in [('Ada', first), ('Lin', second)] for line in (
+            f'- row "{name}"', '  - combobox "Region":',
+            '    - option "North"' + (' [selected]' if selected else ''),
+        )))
+
+    before, after = view(False, False), view(True, False)
+    entry = end_recording(before, after)
+    assert matches_end(entry, before, after)
+    assert not matches_end(entry, before, view(False, True))
+    assert not delta_evidenced(before, after, {('combobox', 'Region')}, recorded=entry)
+
+
+def test_alert_in_a_named_card_is_bound_to_that_card():
+    before = observation('- listitem "Plan A"', '- listitem "Plan B"')
+    expected = observation('- listitem "Plan A"', '  - alert "Failed"', '- listitem "Plan B"')
+    wrong = observation('- listitem "Plan A"', '- listitem "Plan B"', '  - alert "Failed"')
+    assert not matches_end(end_recording(before, expected), before, wrong)
+
+
+@pytest.mark.parametrize('count', ['全{}件です。', '{}件でした', '총 {}건입니다', '{}개예요', '{}건은 처리됩니다'])
+def test_cjk_counts_do_not_crowd_out_a_stable_result(count):
+    before = observation(f'- text "{count.format(41)}"')
+    after = observation(f'- text "{count.format(42)}"', '- status "Saved"')
+    assert delta(before, after)[0] == ['- status "Saved"']
+
+
+@pytest.mark.parametrize('text', ['3行ですべて書く', '2行でしたためる', '2024 개도국 지원', '第 3 条'])
+def test_cjk_phrases_on_a_new_route_are_kept(text):
+    line = f'- text "{text}"'
+    assert line in delta(observation(), observation(line, '- status "Ready"'), route_moved=True)[0]
+
+
+@pytest.mark.parametrize('target', [
+    dict(by='css', value='#email'), dict(by='label', value='Email'),
+    dict(by='role', value='textbox', name='Email'), dict(by='role', value='textbox', name='Ema', exact=False),
+])
+def test_input_echo_requires_independent_evidence_even_if_one_anchor_side_was_omitted(target):
+    old, new = '- textbox "Email": old@example.test', '- textbox "Email": new@example.test'
+    before, after = observation(old), observation(new, '- status "Saved"')
+    targets = input_targets([dict(op='fill', target=target)])
+    assert not delta_evidenced(before, after, targets, recorded=dict(appeared=[new], gone=[]))
+    assert delta_evidenced(before, after, targets, recorded=dict(appeared=['- status "Saved"'], gone=[]))

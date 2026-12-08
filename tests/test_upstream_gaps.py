@@ -6,7 +6,7 @@ import pytest
 
 from e2e_web import (AgentConfig, CacheConfig, E2EError, FunctionExecutor, Secret, StepRecord, Unique,
                      WebSession)
-from e2e_web._utils import bound_output, templates_collide, truncate_utf8
+from e2e_web._utils import bound_output, canonical, templates_collide, truncate_utf8
 from e2e_web.cache import (delta, delta_evidenced, end_baseline, matches_end, opens_with_navigate,
                            route, same_route, valid_entry)
 from e2e_web.screen_update import ScreenPresenter
@@ -250,13 +250,16 @@ def test_screen_presenter_falls_back_to_a_whole_screen_when_most_of_it_changed()
     assert presenter.alias("n0") == "n1"
 
 
-def test_screen_presenter_never_diffs_a_truncated_listing():
+def test_screen_presenter_diffs_truncated_listings_without_inferred_removals():
     presenter = ScreenPresenter()
-    presenter.present(dict(id="s1", url="/form", nodes=[dict(id="a", role="button", name="Save")]))
-    truncated = presenter.present(dict(id="s2", url="/form", truncated=True,
-                                       nodes=[dict(id="a", role="button", name="Save")]))
-    assert not presenter.diffed and "nodes" in truncated
-    again = presenter.present(dict(id="s3", url="/form", nodes=[dict(id="a", role="button", name="Save")]))
+    nodes = [dict(id=f"n{i}", role="button", name=f"Button {i} with a long label") for i in range(8)]
+    presenter.present(dict(id="s1", url="/form", nodes=nodes))
+    partial = [dict(nodes[0], name="Saved")] + nodes[1:-1]
+    truncated = presenter.present(dict(id="s2", url="/form", truncated=True, nodes=partial))
+    assert presenter.diffed and truncated["truncated"]
+    assert truncated["changes"]["changed"][0]["now"] == {"name": "Saved"}
+    assert truncated["changes"]["removed"] == []
+    again = presenter.present(dict(id="s3", url="/form", nodes=nodes))
     assert "nodes" in again
 
 
@@ -582,10 +585,41 @@ def test_a_value_read_off_the_screen_is_not_recorded(tmp_path):
     literal = CacheConfig(directory=tmp_path / "literal", mode="read-write")
     with WebSession(ShownCodeEngine(), name="literal", app_identity="app",
                     executor=FunctionExecutor(decide), cache=literal) as session:
-        session.agent.act("Enter CODE-123 into the field")
+        session.agent.act_once("Enter CODE-123 into the field")
         session.verify(lambda: session.engine.actions)
         assert "derived" not in session.steps[-2].cache
     assert len(list((tmp_path / "literal").glob("*.json"))) == 1
+
+
+def test_an_act_with_only_an_input_echo_does_not_store_an_unreplayable_flow(tmp_path):
+    def decide(request, *, timeout):
+        return ({"done": True} if request['history'] else
+                {"action": dict(op="fill", target=target(), value="Ada")})
+
+    cache = CacheConfig(directory=tmp_path, mode="read-write")
+    with WebSession(Engine(), name="echo-only", app_identity="app",
+                    executor=FunctionExecutor(decide), cache=cache) as session:
+        session.agent.act("Enter Ada")
+        session.verify(lambda: session.engine.value == "Ada")
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_unchanged_listing_after_activation_is_reported_before_another_decision():
+    class PendingSave(Engine):
+        def perform(self, action, *, timeout):
+            self.actions.append(action)
+
+    def decide(request, *, timeout):
+        if not request['history']:
+            return {"action": dict(op="click", target=target("button", "Apply"))}
+        assert 'check its outcome' in request['action_effect']
+        return {"blocked": "Save confirmation is pending"}
+
+    with WebSession(PendingSave(), name="pending-save", app_identity="app",
+                    executor=FunctionExecutor(decide), cache=CacheConfig(mode="off")) as session:
+        with pytest.raises(E2EError, match="Save confirmation is pending"):
+            session.agent.act("Save the form")
+        assert len(session.engine.actions) == 1
 
 
 def test_an_alert_anchor_matches_by_shape_not_by_its_clock():
@@ -653,6 +687,19 @@ def test_a_dispatched_timeout_is_classified_as_uncertain_commit():
             return "Locator.click: Timeout 20000ms exceeded."
 
     assert BrowserEngine.translate(NotDispatchedTimeout()).code == "ACTION_FAILED"
+
+
+@pytest.mark.parametrize('failure', [
+    'Execution context was destroyed, most likely because of a navigation',
+    'Target page, context or browser has been closed',
+])
+def test_a_dispatched_action_is_uncertain_if_its_context_disappears(failure):
+    from e2e_web.browser import BrowserEngine
+
+    error = RuntimeError(failure)
+    assert BrowserEngine.translate(error).code == 'NODE_STALE'
+    error.log = ['  - performing click action']
+    assert BrowserEngine.translate(error).code == 'ACTION_MAY_HAVE_COMMITTED'
 
 
 def test_an_exploring_judgment_sends_the_read_only_prompt(monkeypatch):
@@ -804,10 +851,11 @@ def test_a_recorded_prefix_replays_before_a_run_time_value_gap(tmp_path):
     assert entry["actions"][-1]["reason"] == "whole-node"
 
     with WebSession(OpeningCodeEngine(), name="gap", app_identity="app",
+                    executor=FunctionExecutor(record_with),
                     cache=CacheConfig(directory=tmp_path / "cache", strict=True)) as session:
-        with pytest.raises(E2EError, match="REPLAY_STALE"):
-            session.agent.act("Open the panel and enter the code shown")
-        assert session.engine.actions == []
+        result = session.agent.act("Open the panel and enter the code shown")
+        assert result.cache["reason"] == "gap"
+        assert [action["op"] for action in session.engine.actions] == ["click", "fill"]
 
     class RedirectedEngine(OpeningCodeEngine):
         def perform(self, action, *, timeout):
@@ -815,10 +863,11 @@ def test_a_recorded_prefix_replays_before_a_run_time_value_gap(tmp_path):
             self.url = "https://another.example/form"
 
     with WebSession(RedirectedEngine(), name="gap", app_identity="app",
+                    executor=FunctionExecutor(lambda *_args, **_kwargs: {"done": True}),
                     cache=CacheConfig(directory=tmp_path / "cache", mode="read-only")) as session:
-        with pytest.raises(E2EError, match="REPLAY_STALE"):
-            session.agent.act("Open the panel and enter the code shown")
-        assert len(session.engine.actions) == 1 and session.steps[-1].model_calls == 0
+        result = session.agent.act("Open the panel and enter the code shown")
+        assert result.cache["reason"] == "route-changed"
+        assert len(session.engine.actions) == 1 and result.model_calls == 1
 
     def continue_with(request, *, timeout):
         done = sum(1 for item in request["history"]
@@ -890,10 +939,11 @@ def test_a_stateful_model_step_sends_one_conversation_and_screen_updates(monkeyp
 
     monkeypatch.setattr(models, "urlopen", send)
     presenter = ScreenPresenter()
+    stable_nodes = [dict(id=f"row{i}", role="row", name=f"Order {i}") for i in range(5)]
     first = dict(id="s1", url="https://app.example/form", title="Form",
-                 nodes=[dict(id="a", role="button", name="Save", value="")])
+                 nodes=[dict(id="a", role="button", name="Save", value=""), *stable_nodes])
     second = dict(id="s2", url="https://app.example/form", title="Form",
-                  nodes=[dict(id="a", role="button", name="Save", value=""),
+                  nodes=[dict(id="a", role="button", name="Save", value=""), *stable_nodes,
                          dict(id="b", role="status", name="Saved", value="")])
     executor = DeepSeekExecutor(model="local", api_key="test")
     token = _model_step.set(({}, True, presenter))
@@ -912,7 +962,7 @@ def test_a_stateful_model_step_sends_one_conversation_and_screen_updates(monkeyp
     update = json.loads(bodies[1]["messages"][3]["content"])
     assert first_screen["nodes"] and "changes" not in first_screen
     assert "nodes" not in update["observation"] and "changes" in update["observation"]
-    assert update["observation"]["changes"]["added"][0]["id"] == "n2"
+    assert update["observation"]["changes"]["added"][0]["id"] == "n7"
     assert update["history"][0]["action"]["op"] == "click"
     assert "one conversation" in bodies[1]["messages"][0]["content"]
     assert len(presenter.messages) == 4
@@ -944,9 +994,10 @@ def test_stateful_wire_rollover_keeps_aliases_and_sends_pending_history(monkeypa
     token = models._model_step.set(({}, True, presenter))
     try:
         history = []
+        stable_nodes = [dict(id=f"row{i}", role="row", name=f"Order {i}") for i in range(5)]
         for i in range(12):
             nodes = [dict(id="x", role="textbox", name="X", focused=(i == 0)),
-                     dict(id="y", role="button", name="Y")]
+                     dict(id="y", role="button", name="Y"), *stable_nodes]
             model.complete(dict(kind="act", stateful=True, instruction="Read", history=list(history),
                                 observation=dict(id=f"s{i}", nodes=nodes, downloads=[{"n": i}])), timeout=2)
             history.append(dict(result=str(i) + "a" * 550))
@@ -959,6 +1010,87 @@ def test_stateful_wire_rollover_keeps_aliases_and_sends_pending_history(monkeypa
     fresh = [json.loads(turn[-1]["content"]) for turn in messages[1:] if len(turn) == 2]
     assert fresh and all(turn["observation"]["nodes"][0]["id"] == "n1" for turn in fresh)
     assert all(sum(len(m["content"].encode()) for m in turn) <= 12500 for turn in messages)
+
+
+def test_stateful_compaction_keeps_action_receipts_and_the_latest_baseline(monkeypatch):
+    from io import BytesIO
+    from e2e_web import DeepSeekExecutor, models
+
+    presenter, requests = ScreenPresenter(), []
+
+    def provider(request, *, timeout):
+        requests.append(json.loads(request.data)["messages"])
+        return BytesIO(b'{"choices":[{"message":{"content":"{\\"done\\":true}"}}]}')
+
+    def nodes(prefix, changed=False):
+        return [dict(id=f"{prefix}-{i}", role="button", name=f"{prefix}-{i}-" + "x" * 330,
+                     selected=changed and i == 0) for i in range(20)]
+
+    monkeypatch.setattr(models, "urlopen", provider)
+    model = DeepSeekExecutor(model="test", api_key="test", max_input_tokens=18000)
+    token = models._model_step.set(({}, True, presenter))
+    try:
+        model.complete(dict(kind="act", instruction="Keep going", stateful=True, history=[],
+                            observation=dict(id="old", nodes=nodes("old"), dialogs=[{"message": "ready"}])), timeout=2)
+        history = [{"result": "first action receipt"}]
+        model.complete(dict(kind="act", instruction="Keep going", stateful=True, history=history,
+                            observation=dict(id="old-update", nodes=nodes("old", True))), timeout=2)
+        model.complete(dict(kind="act", instruction="Keep going", stateful=True, history=history,
+                            observation=dict(id="checkpoint", nodes=nodes("new"))), timeout=2)
+        model.complete(dict(kind="act", instruction="Keep going", stateful=True, history=history,
+                            observation=dict(id="new-update", nodes=nodes("new", True))), timeout=2)
+    finally:
+        models._model_step.reset(token)
+
+    assert '"nodes"' in requests[1][1]["content"]
+    user = [json.loads(m["content"]) for m in requests[-1] if m["role"] == "user"]
+    assert user[0]["instruction"] == "Keep going"
+    assert user[0]["observation"] == {"id": "old", "superseded": True, "dialogs": [{"message": "ready"}]}
+    assert user[1]["history"] == history
+    assert user[1]["observation"]["superseded"]
+    assert user[2]["observation"]["nodes"][0]["id"] == "n21"
+    assert user[3]["observation"]["changes"]["since"] == "checkpoint"
+    assert user[3]["observation"]["changes"]["changed"][0]["id"] == "n21"
+    assert sum(len(m["content"].encode()) for m in requests[-1]) <= 18000
+
+
+def test_stateful_input_budget_rebases_an_active_delta_chain_without_losing_receipts(monkeypatch):
+    from io import BytesIO
+    from e2e_web import DeepSeekExecutor, models
+
+    requests, presenter = [], ScreenPresenter()
+
+    def provider(request, *, timeout):
+        requests.append(json.loads(request.data)["messages"])
+        return BytesIO(b'{"choices":[{"message":{"content":"{\\"done\\":true}"}}]}')
+
+    monkeypatch.setattr(models, "urlopen", provider)
+    model = DeepSeekExecutor(model="test", api_key="test", max_input_tokens=12000)
+    token = models._model_step.set(({}, True, presenter))
+    try:
+        history = []
+        for i in range(10):
+            nodes = [dict(id=f"n{j}", role="button", name=f"Button {j} " + "a" * 120,
+                          value=f"{i}" + "x" * 200 if j == 0 else "") for j in range(20)]
+            nodes[0]["controls"] = ["n2"]
+            model.complete(dict(kind="act", instruction="Edit", history=list(history), stateful=True,
+                                observation=dict(id=f"s{i}", nodes=nodes,
+                                                 dialogs=[{"message": "initial dialog"}] if i == 0 else [])),
+                           timeout=2)
+            history.append(dict(result=f"receipt {i}"))
+    finally:
+        models._model_step.reset(token)
+    for messages in requests:
+        assert sum(len(m["content"].encode()) for m in messages) <= 12000
+    turns = [[json.loads(message["content"]) for message in messages if message["role"] == "user"]
+             for messages in requests]
+    checkpoint = next(turn for turn in turns if turn[0]["observation"].get("superseded")
+                      and "nodes" in turn[-1]["observation"])
+    assert checkpoint[0]["observation"]["dialogs"] == [{"message": "initial dialog"}]
+    assert [event["result"] for turn in checkpoint for event in turn["history"]] == [
+        f"receipt {i}" for i in range(len(checkpoint) - 1)]
+    latest = checkpoint[-1]["observation"]
+    assert latest["nodes"][0]["controls"] == [latest["nodes"][2]["id"]]
 
 
 def test_frame_admission_requires_an_app_site_for_external_documents():
@@ -1033,9 +1165,22 @@ def test_overflow_retry_reduces_tree_only_observations():
 @pytest.mark.parametrize("order", [("b", "a", "c"), ("a", "d", "b", "c")])
 def test_screen_update_preserves_current_dom_order(order):
     presenter = ScreenPresenter()
-    presenter.present(dict(id="first", nodes=[dict(id=i) for i in "abc"]))
-    current = presenter.present(dict(id="next", nodes=[dict(id=i) for i in order]))
-    assert [node["id"] for node in current["nodes"]] == list(order)
+    nodes = {i: dict(id=i, role="button", name=f"A longer control name for {i}") for i in "abcd"}
+    presenter.present(dict(id="first", nodes=[nodes[i] for i in "abc"]))
+    expected = dict(id="next", nodes=[nodes[i] for i in order])
+    current = presenter.present(expected)
+    assert current['changes']['order'] == list(order)
+    assert current['changes']['added'] == ([nodes['d']] if 'd' in order else [])
+    assert len(canonical(current).encode()) < len(canonical(expected).encode())
+
+
+def test_small_observation_uses_the_shorter_full_screen():
+    presenter = ScreenPresenter()
+    view = dict(id="first", nodes=[dict(id="a", role="button")])
+    presenter.present(view)
+    next_view = dict(view, id="next")
+    assert presenter.present(next_view) == next_view
+    assert not presenter.diffed
 
 
 def test_clicked_button_state_is_evidence():
@@ -1086,3 +1231,1017 @@ def test_end_baseline_keeps_distinct_records_on_the_same_route():
     first = view('- text "Order A"', "https://app.example/orders/123")
     second = view('- text "Order B"', "https://app.example/orders/456")
     assert end_baseline([first, second], second["url"], before) is second
+
+
+@pytest.mark.parametrize("typed", ["Apr 14", "14 Apr", "December 1st", "5:30 PM"])
+def test_derived_date_detects_month_names_and_ampm_times(typed, tmp_path):
+    class DateEngine(Engine):
+        def perform(self, action, *, timeout):
+            super().perform(action, timeout=timeout)
+            self.value = action["value"]
+
+        def observe(self, *, timeout):
+            return view(f'- textbox "When": {self.value}\n- status "{self.value or "Empty"}"')
+
+    def decide(request, *, timeout):
+        if request["history"]:
+            return {"done": True}
+        return {"action": dict(op="fill", target=target("textbox", "When"), value=typed)}
+
+    cache = CacheConfig(directory=tmp_path, mode="read-write")
+    with WebSession(DateEngine(), name="derived-month-date", app_identity="app",
+                    executor=FunctionExecutor(decide), cache=cache) as session:
+        result = session.agent.act("Fill today's date")
+        session.verify(lambda: session.engine.value == typed)
+        assert result.cache.get("derived") == "date"
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_cuid_and_alphanumeric_minted_test_id_shapes():
+    from e2e_web.browser import _test_id_shape
+
+    assert _test_id_shape("rf__node-cm4x8k2p91") == _test_id_shape("rf__node-zx9y7w6v54")
+    assert _test_id_shape("row-k8m2n9p4-edit") == _test_id_shape("row-a1b2c3d4-edit")
+    assert _test_id_shape("row-1-2") is None
+    assert _test_id_shape("row-foo-bar") is None
+
+
+def test_focus_only_keys_skip_commit_warning_while_enter_keeps_it():
+    class StaticEngine(Engine):
+        def perform(self, action, *, timeout):
+            self.actions.append(action)
+
+    for key, expect_warning in (("Tab", False), ("ArrowDown", False), ("Shift+ArrowRight", False), ("Enter", True)):
+        seen = []
+
+        def decide(request, *, timeout):
+            seen.append(request)
+            if not request["history"]:
+                return {"action": dict(op="press", value=key)}
+            return {"done": True}
+
+        with WebSession(StaticEngine(), name=f"key-{key}", app_identity="app",
+                        executor=FunctionExecutor(decide), cache=CacheConfig(mode="off")) as session:
+            session.agent.act(f"Press {key}")
+        assert ("action_effect" in seen[1]) is expect_warning
+
+
+def test_translate_preserves_specific_actionability_blocker_from_call_log():
+    from e2e_web.browser import BrowserEngine
+
+    exc = TimeoutError(
+        "Locator.click: Timeout 5000ms exceeded.\n"
+        "Call log:\n"
+        "  - waiting for get_by_role('button', name='Save')\n"
+        "  -   <div class=\"cookie-banner\">Accept cookies</div> from <div id=\"consent\"> subtree intercepts pointer events\n"
+        "  - retrying click action\n"
+    )
+    translated = BrowserEngine.translate(exc)
+    assert translated.code == "ACTION_FAILED"
+    assert "cookie-banner" in str(translated) and "intercepts pointer events" in str(translated)
+
+
+def test_stateful_multimodal_conversation_batches_screenshot_elision_and_keeps_truncated_turns(monkeypatch):
+    import base64
+    from io import BytesIO
+    import struct
+    import zlib
+    from e2e_web import DeepSeekExecutor, models
+
+    def tiny_png(width=28, height=28):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        raw = b"".join(b"\x00" + b"\x00\x00\x00" * width for _ in range(height))
+        return base64.b64encode(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")).decode()
+
+    requests, presenter = [], ScreenPresenter()
+    shot = tiny_png()
+
+    def provider(request, *, timeout):
+        requests.append(json.loads(request.data)["messages"])
+        return BytesIO(b'{"choices":[{"message":{"content":"{\\"done\\":true}"}}]}')
+
+    monkeypatch.setattr(models, "urlopen", provider)
+    model = DeepSeekExecutor(model="vision-model", api_key="test", supports_vision=True, max_input_tokens=32000)
+    token = models._model_step.set(({}, True, presenter))
+    try:
+        history = []
+        base_nodes = [dict(id=f"row{i}", role="row", name=f"Row {i}") for i in range(6)]
+        for i in range(5):
+            nodes = [dict(id="b1", role="button", name="Save", selected=(i % 2 == 1)), *base_nodes]
+            model.complete(dict(kind="act", stateful=True, instruction="Save visually", history=list(history),
+                                screenshot=shot, visual=dict(id=f"v{i}", width=28, height=28, scale=1),
+                                observation=dict(id=f"s{i}", nodes=nodes, truncated=(i == 2))), timeout=2)
+            history.append(dict(result=f"step {i}"))
+    finally:
+        models._model_step.reset(token)
+
+    # Conversation stayed intact across vision turns and even across the truncated turn (i == 2).
+    assert len(requests[3]) == 8
+    assert len(requests[4]) == 10
+    # Turn 4 (4 images total, 2 stale < batch 3): no image elided yet (prefix cache preserved).
+    images_turn4 = sum(1 for m in requests[3] if isinstance(m.get("content"), list)
+                       for p in m["content"] if p.get("type") == "image_url")
+    assert images_turn4 == 4
+    # Turn 5 (5 images total, 3 stale >= batch 3): oldest 3 screenshots elided in one batch, newest 2 kept!
+    images_turn5 = sum(1 for m in requests[4] if isinstance(m.get("content"), list)
+                       for p in m["content"] if p.get("type") == "image_url")
+    elided_turn5 = sum(1 for m in requests[4] if isinstance(m.get("content"), list)
+                       for p in m["content"] if p.get("type") == "text" and "earlier screenshot elided" in p.get("text", ""))
+    assert images_turn5 == 2 and elided_turn5 == 3
+
+
+def test_protected_app_scopes_origins_redacts_basic_auth_and_validates():
+    import base64
+    from e2e_web.protected_app import ProtectedApp
+
+    pw = Secret("pw", "s3cr3t-pass!")
+    cfg = ProtectedApp.build(
+        base_url="https://app.example:443/dashboard",
+        headers={"X-API-Key": Secret("api", "tok-999")},
+        basic_auth=("alice", pw),
+        credential_origins=("https://api.example:8443",),
+    )
+    assert cfg is not None
+    assert cfg.matches_url("https://app.example/anything")
+    assert cfg.matches_url("https://api.example:8443/v1/items")
+    assert not cfg.matches_url("https://cdn.thirdparty.example/app.js")
+    assert not cfg.matches_url("http://app.example/")
+    b64 = base64.b64encode(b"alice:s3cr3t-pass!").decode()
+    assert {entry["origin"] for entry in cfg.http_credentials()} == {"https://app.example", "https://api.example:8443"}
+    assert all(entry["password"] == pw.value for entry in cfg.http_credentials())
+    assert pw.value in cfg.redactions and b64 in cfg.redactions and "tok-999" in cfg.redactions
+
+    header_and_auth = ProtectedApp.build(base_url="https://app.example", headers={"Authorization": "Bearer x"},
+                                         basic_auth=("alice", "pw"))
+    assert dict(header_and_auth.headers)["Authorization"] == "Bearer x"
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        ProtectedApp.build(base_url="https://app.example/dashboard?a=1", headers={"X-Test": "1"})
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        ProtectedApp.build(headers={"X-Test": "1"})  # No allowed origins.
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        ProtectedApp.build(base_url="https://app.example", headers={"Bad\r\nHeader": "1"})
+
+
+def test_recoverable_action_error_redacts_secret_before_512_char_truncation():
+    secret = Secret("tok", "SUPER-SECRET-TOKEN-ACROSS-BOUNDARY")
+    seen = []
+
+    class LeakyEngine(Engine):
+        def perform(self, action, *, timeout):
+            raise E2EError("ACTION_FAILED", "x" * 505 + secret.value)
+
+    def decide(request, *, timeout):
+        seen.append(request)
+        if not request["history"]:
+            return {"action": dict(op="click", target=target())}
+        return {"done": True}
+
+    with WebSession(LeakyEngine(), name="redact-cut", app_identity="app",
+                    executor=FunctionExecutor(decide), secrets=(secret,),
+                    cache=CacheConfig(mode="off")) as session:
+        session.agent.act("Click button")
+    msg = seen[1]["history"][0]["error"]["message"]
+    assert secret.value[:8] not in msg
+
+
+def test_derived_reason_recognizes_numeric_params_and_multiline_whole_node(tmp_path):
+    class MultiLineEngine(Engine):
+        def __init__(self):
+            super().__init__()
+            self.screen_text = "Order\n  Confirmation"
+            self.typed = []
+
+        def perform(self, action, *, timeout):
+            super().perform(action, timeout=timeout)
+            self.typed.append(action.get("value", ""))
+
+        def observe(self, *, timeout):
+            return view(f'- textbox "Amount": {self.typed[-1] if self.typed else ""}\n- status "{self.typed[-1] if self.typed else "Ready"}"',
+                        nodes=[dict(id="n1", role="text", name=self.screen_text),
+                               dict(id="n2", role="textbox", name="Amount", editable=True)])
+
+    def decide_num(request, *, timeout):
+        if request["history"]:
+            return {"done": True}
+        return {"action": dict(op="fill", target=target("textbox", "Amount"), value="4250")}
+
+    cache = CacheConfig(directory=tmp_path / "num", mode="read-write")
+    with WebSession(MultiLineEngine(), name="num-param", app_identity="app",
+                    executor=FunctionExecutor(decide_num), cache=cache) as session:
+        result = session.agent.act("Enter amount", {"amount": 4250})
+        session.verify(lambda: True)
+        assert "derived" not in result.cache
+
+    def decide_ml(request, *, timeout):
+        if request["history"]:
+            return {"done": True}
+        return {"action": dict(op="fill", target=target("textbox", "Amount"), value="Order Confirmation")}
+
+    cache_ml = CacheConfig(directory=tmp_path / "ml", mode="read-write")
+    with WebSession(MultiLineEngine(), name="ml-node", app_identity="app",
+                    executor=FunctionExecutor(decide_ml), cache=cache_ml) as session:
+        result = session.agent.act("Copy banner")
+        session.verify(lambda: True)
+        assert result.cache.get("derived") == "whole-node"
+
+
+def test_template_strict_expand_marker_guard_and_skip_keys():
+    from e2e_web._utils import has_template_marker, template
+
+    with pytest.raises(ValueError, match="unresolved"):
+        template("hello {{e2e_unique:missing}}", {}, expand=True, strict=True)
+    assert has_template_marker({"a": ["literal {{e2e_unique:slot}}"]})
+    assert not has_template_marker({"a": ["plain text"]})
+    action = {"op": "fill", "by": "fill", "value": "fill"}
+    templated = template(action, {"s1": "fill"}, skip_keys=("op", "by", "secret"))
+    assert templated["op"] == "fill" and templated["by"] == "fill"
+    assert templated["value"] == "{{e2e_unique:s1}}"
+
+
+def test_route_decodes_query_terms_and_keeps_opaque_urls_and_status_ranking():
+    assert route("https://app.example/items?ts=2026-10-01T10%3A00%3A00Z&q=hello+world") == "/items?q=:id&ts=:id"
+    assert route("about:blank") == "about:blank"
+
+    before = view('- textbox "When": 2026-11-26\n- listitem "A"')
+    after = view('- textbox "When": 2026-11-27\n- listitem "A"\n- status "Saved"')
+    appeared, _ = delta(before, after)
+    assert appeared == ['- status "Saved"']
+
+    rows = "\n".join(f'- listitem "Item {i}"' for i in range(9))
+    before_s = view(rows)
+    after_s = view(rows + '\n- button "Extra"\n- status "Done"')
+    appeared_s, _ = delta(before_s, after_s)
+    assert appeared_s[0] == '- status "Done"'
+
+
+def test_cache_settlement_survived_failure_transient_outage_and_holds_same_flow(tmp_path):
+    from e2e_web.cache import holds_same_flow
+
+    store_dir = tmp_path / "cache"
+    with WebSession(Engine(), name="survived", app_identity="app", executor=FunctionExecutor(brain),
+                    cache=CacheConfig(directory=store_dir, mode="read-write")) as session:
+        session.agent.act("Apply input", {"value": "hello"})
+        with pytest.raises(E2EError):
+            session.verify(lambda: False)
+        # A later passing check must NOT retroactively confirm pre-failure recordings.
+        session.verify(lambda: True)
+    assert not list(store_dir.glob("*.json"))
+
+    # Transient provider failure must not evict an existing unconfirmed entry.
+    store_dir2 = tmp_path / "cache2"
+    with WebSession(Engine(), name="transient", app_identity="app", executor=FunctionExecutor(brain),
+                    cache=CacheConfig(directory=store_dir2, mode="read-write")) as session:
+        session.agent.act("Apply input", {"value": "hello"})
+        session.verify(lambda: True)
+    files = list(store_dir2.glob("*.json"))
+    assert len(files) == 1
+
+    def fail_provider(request, *, timeout):
+        raise E2EError("MODEL_PROVIDER_FAILED", "503 gateway")
+
+    with WebSession(Engine(), name="transient", app_identity="app", executor=FunctionExecutor(fail_provider),
+                    cache=CacheConfig(directory=store_dir2, mode="read-write")) as session:
+        session.agent.act("Apply input", {"value": "hello"})
+        with pytest.raises(E2EError, match="MODEL_PROVIDER_FAILED"):
+            session.agent.assert_("Check outcome")
+    assert files[0].exists()
+    assert holds_same_flow({"actions": [1], "summary": "a", "end_wait_ms": 100},
+                           {"actions": [1], "summary": "b", "end_wait_ms": 999})
+
+
+def test_screen_presenter_forces_full_screen_on_tab_switch():
+    presenter = ScreenPresenter()
+    nodes = [dict(id=f"n{i}", role="button", name=f"Btn {i}") for i in range(6)]
+    presenter.present(dict(id="s1", url="https://app.example/a", active_tab=1, nodes=nodes))
+    switched = presenter.present(dict(id="s2", url="https://app.example/b", active_tab=2, nodes=nodes))
+    assert not presenter.diffed and "nodes" in switched
+
+
+def test_model_tool_choice_fallback_content_filter_cached_pricing_and_reasoning(monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from e2e_web import DeepSeekExecutor, models
+
+    seen_choices = []
+
+    def send(request, *, timeout):
+        doc = json.loads(request.data)
+        seen_choices.append(doc.get("tool_choice"))
+        if doc.get("tool_choice") == "required":
+            raise HTTPError(request.full_url, 400, "bad request", {}, BytesIO(b"tool_choice required unsupported"))
+        return BytesIO(json.dumps({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "complete_step", "arguments": '{"summary":"ok"}'}}
+            ]}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "prompt_cache_hit_tokens": 600},
+        }).encode())
+
+    monkeypatch.setattr(models, "urlopen", send)
+    models._AUTO_TOOL_CHOICE.clear()
+    executor = DeepSeekExecutor(model="fallback-model", api_key="test", native_tools=True,
+                                price_per_mtok=(1.0, 2.0, 0.25))
+    usage = {}
+    token = models._model_step.set((usage, False, None))
+    try:
+        assert executor.complete({"kind": "act"}, timeout=5) == {"summary": "ok", "done": True}
+        assert executor.complete({"kind": "act"}, timeout=5) == {"summary": "ok", "done": True}
+    finally:
+        models._model_step.reset(token)
+    # First call retried required -> auto; second call remembered auto immediately.
+    assert seen_choices == ["required", "auto", "auto"]
+    # 400 uncached * 1.0 + 600 cached * 0.25 + 200 completion * 2.0 = 950 / 1e6 = 0.00095 per call -> 0.0019 total
+    assert usage["estimated_cost_usd"] == 0.0019
+
+    # content_filter finish_reason maps to MODEL_REFUSED
+    monkeypatch.setattr(models, "urlopen", lambda req, *, timeout: BytesIO(
+        json.dumps({"choices": [{"finish_reason": "content_filter", "message": {"content": ""}}]}).encode()))
+    with pytest.raises(E2EError, match="MODEL_REFUSED"):
+        DeepSeekExecutor(model="filter-model", api_key="test").complete({"kind": "act"}, timeout=5)
+
+
+def test_agent_verdicts_explore_overflow_wait_for_reason_and_extract_missing():
+    from e2e_web import AssertionFailed
+
+    # act failed & custom blockable error code
+    with WebSession(Engine(), name="verdicts", app_identity="app",
+                    executor=FunctionExecutor(lambda req, **_: {"failed": "button is broken"}),
+                    cache=CacheConfig(mode="off")) as s:
+        with pytest.raises(AssertionFailed, match="button is broken"):
+            s.agent.act("Click save")
+
+    with WebSession(Engine(), name="auth-block", app_identity="app",
+                    executor=FunctionExecutor(lambda req, **_: {"blocked": "need login", "error_code": "AUTH_REQUIRED"}),
+                    cache=CacheConfig(mode="off")) as s:
+        with pytest.raises(E2EError, match="AUTH_REQUIRED"):
+            s.agent.act("Open settings")
+
+    # assert_ inconclusive verdict with vision hint
+    with WebSession(Engine(), name="inconclusive", app_identity="app",
+                    executor=FunctionExecutor(lambda req, **_: {"verdict": "inconclusive", "reason": "chart not in tree"}),
+                    cache=CacheConfig(mode="off")) as s:
+        with pytest.raises(AssertionFailed, match="ASSERTION_INCONCLUSIVE.*vision=True"):
+            s.agent.assert_("Verify bar chart is green")
+
+    # explore=True CONTEXT_OVERFLOW fails immediately with ASSERTION_INCONCLUSIVE
+    def overflow_exec(req, *, timeout):
+        raise E2EError("CONTEXT_OVERFLOW", "too long")
+
+    with WebSession(Engine(), name="explore-ovf", app_identity="app",
+                    executor=FunctionExecutor(overflow_exec), cache=CacheConfig(mode="off")) as s:
+        with pytest.raises(AssertionFailed, match="ASSERTION_INCONCLUSIVE"):
+            s.agent.assert_("Find footer", explore=True)
+
+    # wait_for includes last judgment reason on budget exhaustion
+    with WebSession(Engine(), name="wait-reason", app_identity="app",
+                    executor=FunctionExecutor(lambda req, **_: {"passed": False, "reason": "still pending approval"}),
+                    cache=CacheConfig(mode="off")) as s:
+        with pytest.raises(E2EError, match="last judgment: still pending approval"):
+            s.agent.wait_for("Order approved", max_model_calls=1, interval=0.01)
+
+    # extract found=false -> ASSERTION_INCONCLUSIVE, and repair quotes exact issue + required fields
+    with WebSession(Engine(), name="extract-missing", app_identity="app",
+                    executor=FunctionExecutor(lambda req, **_: {"found": False, "missing": "invoice total"}),
+                    cache=CacheConfig(mode="off")) as s:
+        with pytest.raises(AssertionFailed, match="ASSERTION_INCONCLUSIVE.*invoice total"):
+            s.agent.extract("Read total")
+
+    repairs = []
+
+    def repair_extract(req, *, timeout):
+        if req.get("repair"):
+            repairs.append(req["repair"])
+            return {"value": {"total": 42}}
+        return {"value": {"wrong": 1}}
+
+    with WebSession(Engine(), name="extract-repair", app_identity="app",
+                    executor=FunctionExecutor(repair_extract), cache=CacheConfig(mode="off")) as s:
+        got = s.agent.extract("Read total", schema={"type": "object", "required": ["total"],
+                                                    "properties": {"total": {"type": "integer"}}})
+        assert got == {"total": 42}
+    assert repairs and "total" in repairs[0] and "wrong" in repairs[0]
+
+
+def test_tabs_walks_multi_hop_opener_chain_and_defers_blank_download_tabs():
+    from types import SimpleNamespace
+    from e2e_web.tabs import Tabs
+
+    class FakePage:
+        def __init__(self, url="https://app.example/", opener=None):
+            self.url = url
+            self._opener = opener
+            self.closed = False
+            self.context = None
+
+        def opener(self):
+            return self._opener
+
+        def is_closed(self):
+            return self.closed
+
+    ctx = SimpleNamespace(pages=[])
+    p1 = FakePage("https://app.example/1")
+    p1.context = ctx
+    ctx.pages.append(p1)
+    tabs = Tabs(p1, own_initial=True)
+
+    # Blank download-only tab (url == "") is deferred until a document commits.
+    dl = FakePage("", opener=p1)
+    dl.context = ctx
+    ctx.pages.append(dl)
+    tabs.refresh()
+    assert list(tabs.entries) == [1]
+
+    # Multi-hop opener chain: 1 -> 2 -> 3. Closing 2 then 3 returns focus to 1.
+    p2 = FakePage("https://app.example/2", opener=p1)
+    p3 = FakePage("https://app.example/3", opener=p2)
+    p2.context = p3.context = ctx
+    ctx.pages.extend([p2, p3])
+    tabs.refresh()
+    tabs.active = 3
+    p2.closed = True
+    tabs.refresh()
+    assert tabs.active == 3
+    p3.closed = True
+    tabs.refresh()
+    assert tabs.active == 1
+
+
+def test_protected_app_allows_rfc9110_tab_rejects_wildcard_port0_and_trailing_delimiters():
+    from e2e_web.protected_app import ProtectedApp
+
+    cfg = ProtectedApp.build(
+        base_url="https://app.example",
+        headers={"X-Custom": "part1\tpart2"},
+        credential_origins=("https://api.example/",),
+    )
+    assert cfg is not None and dict(cfg.headers)["X-Custom"] == "part1\tpart2"
+
+    for bad_origin in (
+        "https://*.example.com",
+        "https://example.com:0",
+        "https://example.com?",
+        "https://example.com#",
+    ):
+        with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+            ProtectedApp.build(headers={"X-Test": "1"}, credential_origins=(bad_origin,))
+
+    # Install routes via URL predicate rather than intercepting every request with "**/*".
+    routed = []
+
+    class FakeContext:
+        def route(self, matcher, handler):
+            routed.append((matcher, handler))
+
+        def unroute(self, matcher, handler):
+            routed.remove((matcher, handler))
+
+    uninstall = cfg.install(FakeContext())
+    assert len(routed) == 1 and callable(routed[0][0])
+    assert routed[0][0]("https://api.example/v1")
+    assert not routed[0][0]("https://thirdparty.example/v1")
+    uninstall()
+    assert routed == []
+
+
+def test_validate_media_permissions_and_app_log_navigation():
+    from types import SimpleNamespace
+    from e2e_web.app_log import AppLog
+    from e2e_web.browser import validate_media, validate_permissions
+
+    assert validate_media(color_scheme="dark", reduced_motion="reduce") == {
+        "color_scheme": "dark", "reduced_motion": "reduce",
+    }
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        validate_media(color_scheme="sepia")
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        validate_media(reduced_motion="fast")
+
+    assert validate_permissions(["geolocation", "geolocation"], "chromium") == ("geolocation",)
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        validate_permissions("geolocation", "chromium")
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        validate_permissions(["camera"], "firefox")
+
+    log = AppLog()
+    log.record_navigation("about:blank")
+    log.record_navigation("about:srcdoc")
+    log.record_navigation("data:text/html,<h1>x</h1>")
+    log.record_navigation("https://app.example/checkout?token=secret")
+    log.record_navigation("https://app.example/help", background=True)
+    log.record_navigation("https://app.example/embed", frame_name="pay")
+    class FakePageError:
+        stack = "Error: boom\n    at submit (https://app.example/app.js:12:4)"
+
+        def __str__(self):
+            return "Error: boom"
+
+    log._page_error(FakePageError())
+    # Root /favicon.ico 404 is ignored, but /sub/favicon.ico 404 is kept.
+    log._response(SimpleNamespace(status=404, url="https://app.example/favicon.ico",
+                                  request=SimpleNamespace(method="GET")))
+    log._response(SimpleNamespace(status=404, url="https://app.example/sub/favicon.ico",
+                                  request=SimpleNamespace(method="GET")))
+    texts = [entry["text"] for entry in log.snapshot()]
+    assert texts == [
+        "navigated to https://app.example/checkout",
+        "a background tab navigated to https://app.example/help",
+        'frame "pay" loaded https://app.example/embed',
+        "Error: boom at submit (https://app.example/app.js:12:4)",
+        "GET https://app.example/sub/favicon.ico 404",
+    ]
+
+
+def test_native_tools_fail_step_and_expanded_blockable_codes(monkeypatch):
+    from io import BytesIO
+    from e2e_web import AssertionFailed, DeepSeekExecutor, models
+
+    seen_tools = []
+
+    def send(request, *, timeout):
+        doc = json.loads(request.data)
+        seen_tools.append([t["function"]["name"] for t in doc.get("tools", [])])
+        return BytesIO(json.dumps({
+            "choices": [{"message": {"tool_calls": [
+                {"id": "f1", "type": "function", "function": {"name": "fail_step", "arguments": '{"failed":"order rejected"}'}}
+            ]}}],
+        }).encode())
+
+    monkeypatch.setattr(models, "urlopen", send)
+    executor = DeepSeekExecutor(model="tools-model", api_key="test", native_tools=True)
+    with WebSession(Engine(), name="native-fail", app_identity="app", executor=executor,
+                    cache=CacheConfig(mode="off")) as s:
+        with pytest.raises(AssertionFailed, match="order rejected"):
+            s.agent.act("Submit order")
+    assert "fail_step" in seen_tools[0]
+
+    for code in ("AUTHENTICATION_FAILED", "SEED_DATA_MISSING", "ENVIRONMENT_UNAVAILABLE"):
+        with WebSession(Engine(), name=f"block-{code}", app_identity="app",
+                        executor=FunctionExecutor(lambda req, *, c=code, **_: {"blocked": "blocked", "error_code": c}),
+                        cache=CacheConfig(mode="off")) as s:
+            with pytest.raises(E2EError) as exc_info:
+                s.agent.act("Run step")
+            assert exc_info.value.code == code
+
+
+def test_fill_secret_scrubs_plaintext_from_engine_errors():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from e2e_web.browser import BrowserEngine
+
+    secret = Secret("api_pass", "UltraSecretValue!42")
+
+    class LeakyTarget:
+        def evaluate(self, script):
+            return True if "isContentEditable" in script else "password"
+
+        def is_enabled(self):
+            return True
+
+        def is_editable(self):
+            return True
+
+        def fill(self, value, *, timeout):
+            raise RuntimeError(f"failed to type {value} into field")
+
+    engine = object.__new__(BrowserEngine)
+
+    @contextmanager
+    def fake_input_target(*args, **kwargs):
+        yield LeakyTarget(), False
+
+    engine._input_target = fake_input_target
+    engine.masked_vision = False
+    with pytest.raises(E2EError) as exc_info:
+        engine.fill_secret(target(), secret, timeout=2)
+    assert secret.value not in str(exc_info.value)
+    assert "<secret:api_pass>" in str(exc_info.value)
+
+
+def test_protected_app_header_override_and_context_validators(tmp_path):
+    from types import SimpleNamespace
+    from e2e_web.protected_app import (
+        ProtectedApp,
+        header_problem,
+        read_init_script,
+        validate_locale,
+        validate_timezone_id,
+        validate_user_agent,
+    )
+
+    cfg = ProtectedApp.build(
+        base_url="https://app.example/dashboard",
+        headers={"X-App-Token": "configured-token", "Accept-Language": "en-US"},
+        basic_auth=("alice", Secret("pw", "secret-pass")),
+    )
+    assert cfg is not None
+    assert cfg.configured_headers_for("https://app.example/api")["x-app-token"] == "configured-token"
+    assert cfg.configured_headers_for("https://other.example/api") is None
+
+    # ProtectedApp.install replaces same-named page headers case-insensitively.
+    installed = []
+
+    class FakeContext:
+        def route(self, matcher, handler):
+            installed.append((matcher, handler))
+
+    cfg.install(FakeContext())
+    assert len(installed) == 1
+    matcher, handler = installed[0]
+    assert matcher("https://app.example/api") is True
+    assert matcher("https://other.example/api") is False
+
+    continued = {}
+
+    class FakeRoute:
+        request = SimpleNamespace(
+            url="https://app.example/api",
+            headers={"X-App-Token": "stale-page-token", "Authorization": "Bearer stale", "x-keep": "yes"},
+        )
+
+        def fallback(self, **kwargs):
+            continued.update(kwargs)
+
+    handler(FakeRoute())
+    hdrs = continued["headers"]
+    assert hdrs["x-app-token"] == "configured-token"
+    assert hdrs["authorization"] == "Bearer stale"
+    assert hdrs["x-keep"] == "yes"
+
+    # Context option validators + header conflict checks
+    assert validate_user_agent("MyAgent/1.0") == "MyAgent/1.0"
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        validate_user_agent("   ")
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        validate_user_agent("Agent\r\nBad")
+    with pytest.raises(E2EError, match="user-agent"):
+        validate_user_agent("MyAgent/1.0", headers={"user-agent": "Conflict/1.0"})
+
+    assert validate_locale("zh-Hans-CN") == "zh-Hans-CN"
+    assert validate_locale("en-US") == "en-US"
+    for bad in ("", "und", "en_US", "123", "en--US"):
+        with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+            validate_locale(bad)
+    with pytest.raises(E2EError, match="accept-language"):
+        validate_locale("en-US", headers={"Accept-Language": "fr-FR"})
+
+    assert validate_timezone_id("UTC") == "UTC"
+    assert validate_timezone_id("Asia/Shanghai") == "Asia/Shanghai"
+    for bad in ("", "+08:00", "-05:00", "asia/shanghai", "Mars/Phobos"):
+        with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+            validate_timezone_id(bad)
+
+    assert header_problem("X-Custom", "a\tb") is None
+    assert header_problem("Bad Name", "ok") is not None
+    assert header_problem("X-Custom", "bad\nval") is not None
+
+    # read_init_script reads Path and sanitizes sourceURL
+    script_file = tmp_path / "init.js"
+    script_file.write_text("window.__loaded = 1;", encoding="utf-8")
+    loaded = read_init_script(script_file)
+    assert "window.__loaded = 1;" in loaded and "//# sourceURL=" in loaded
+    assert read_init_script("window.__inline = 2;") == "window.__inline = 2;"
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        read_init_script(tmp_path / "missing.js")
+
+
+def test_web_chromium_sandbox_and_persistent_cdp_creation_option_guards(monkeypatch):
+    from unittest.mock import Mock
+    from e2e_web import Web
+
+    with pytest.raises(E2EError, match="chromium_sandbox"):
+        Web(chromium_sandbox="no")
+
+    pw = Mock()
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: Mock(start=lambda: pw))
+    with Web(chromium_sandbox=False):
+        assert pw.chromium.launch.call_args.kwargs["chromium_sandbox"] is False
+
+    pw.chromium.launch.side_effect = RuntimeError("BrowserType.launch: Chromium sandboxing failed! check kernel")
+    with pytest.raises(E2EError, match="chromium_sandbox=False") as exc_info:
+        with Web():
+            pass
+    assert exc_info.value.code == "BROWSER_CONNECTION_FAILED"
+
+    # Persistent CDP rejects creation-only session options
+    pw.chromium.launch.side_effect = None
+    default_ctx = Mock()
+    page = Mock()
+    default_ctx.pages = [page]
+    cdp_browser = Mock()
+    cdp_browser.contexts = [default_ctx]
+    pw.chromium.connect_over_cdp.return_value = cdp_browser
+    host = Web(cdp_url="http://browser.test", reconnect_endpoint="http://browser.test")
+    with host:
+        for bad_kwargs in (
+            {"user_agent": "Bot/1.0"},
+            {"locale": "en-US"},
+            {"timezone_id": "UTC"},
+            {"headers": {"X-Test": "1"}},
+            {"basic_auth": ("u", "p")},
+            {"context_options": {"locale": "en-US"}},
+        ):
+            with pytest.raises(E2EError, match="persistent CDP"):
+                host.session(name="bad-cdp", app_identity="app", **bad_kwargs)
+
+
+def test_routes_pattern_matching_validation_and_continue_merging(tmp_path):
+    import re
+    from types import SimpleNamespace
+    from e2e_web.protected_app import ProtectedApp
+    from e2e_web.routes import WebRoute, compile_route_pattern, route_pattern_matches
+
+    assert route_pattern_matches("**/api/*/items\\?v=?", "https://app.example/v1/api/42/items?v=2")
+    assert not route_pattern_matches("**/api/*/items\\?v=?", "https://app.example/v1/api/42/99/items?v=2")
+    assert route_pattern_matches(re.compile(r"/orders/\d+$"), "https://app.example/orders/123")
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        compile_route_pattern("")
+
+    calls = []
+
+    class FakePwRoute:
+        def __init__(self, url="https://app.example/api", headers=None):
+            self.request = SimpleNamespace(
+                url=url, method="GET", resource_type="fetch", headers=headers or {},
+                post_data=None, is_navigation_request=lambda: False,
+            )
+
+        def fulfill(self, **kwargs):
+            calls.append(("fulfill", kwargs))
+
+        def continue_(self, **kwargs):
+            calls.append(("continue", kwargs))
+
+        def abort(self, error_code=None):
+            calls.append(("abort", error_code))
+
+    # Validation checks on fulfill
+    r = WebRoute(FakePwRoute(), resolve_url=lambda u: u, configured_headers=lambda u: None, note_abort=lambda u: None)
+    with pytest.raises(E2EError, match="status"):
+        r.fulfill(status=99)
+    with pytest.raises(E2EError, match="status"):
+        r.fulfill(status=True)
+    with pytest.raises(E2EError, match="takes one of"):
+        r.fulfill(body="hi", json={"a": 1})
+    with pytest.raises(E2EError, match="finite"):
+        r.fulfill(json={"bad": float("nan")})
+    with pytest.raises(E2EError, match="not a readable file"):
+        r.fulfill(path=tmp_path / "nope.bin")
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        r.fulfill(headers={"X-Bad": "line1\nline2"})
+
+    # Valid fulfill with multiline set-cookie + double-decision rejection
+    r.fulfill(status=201, json={"ok": True}, headers={"Set-Cookie": "a=1\nb=2"})
+    assert calls[-1][0] == "fulfill"
+    assert calls[-1][1]["status"] == 201
+    assert calls[-1][1]["json"] == {"ok": True}
+    assert calls[-1][1]["headers"]["Set-Cookie"] == "a=1\nb=2"
+    with pytest.raises(E2EError, match="already decided"):
+        r.abort()
+
+    # continue_ merges ProtectedApp headers, removes None headers, enforces scheme preservation
+    protected = ProtectedApp.build(base_url="https://app.example/", headers={"X-Auth": "tok"})
+    r2 = WebRoute(
+        FakePwRoute("https://app.example/data", {"x-auth": "old", "x-drop": "1", "x-keep": "2"}),
+        resolve_url=lambda u: u,
+        configured_headers=protected.configured_headers_for,
+        note_abort=lambda u: None,
+    )
+    with pytest.raises(E2EError, match="scheme"):
+        r2.continue_(url="file:///etc/passwd")
+    with pytest.raises(E2EError, match="scheme"):
+        r2.continue_(url="http://app.example/downgrade")
+    r2.continue_(headers={**r2.request.headers, "x-drop": None, "X-Added": "3"})
+    merged = calls[-1][1]["headers"]
+    assert merged["x-auth"] == "tok"
+    assert "x-drop" not in merged and merged["x-keep"] == "2" and merged["x-added"] == "3"
+
+
+def test_evaluation_boundary_compile_and_decode():
+    from e2e_web.evaluation import compile_evaluation, decode_evaluation, validate_eval_argument
+
+    src = compile_evaluation("x => x + 1", has_argument=True)
+    assert "getPrototypeOf" in src and "expr(arg)" in src
+    assert validate_eval_argument({"ok": [1, True, None]}) == {"ok": [1, True, None]}
+    assert decode_evaluation('{"ok":true,"value":42}') == 42
+
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        compile_evaluation("   ", has_argument=False)
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        validate_eval_argument(float("nan"))
+    cyclic: dict = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
+        validate_eval_argument(cyclic)
+    with pytest.raises(E2EError) as exc_thrown:
+        decode_evaluation('{"ok":false,"message":"ReferenceError: nope"}')
+    assert exc_thrown.value.code == "EVALUATE_FAILED"
+    with pytest.raises(E2EError) as exc_invalid:
+        decode_evaluation('{"ok":false,"invalid":"contains a cycle"}')
+    assert exc_invalid.value.code == "INVALID_ARGUMENT"
+
+
+def test_cache_end_mismatch_self_heals_without_repair_and_evicts_with_repair(tmp_path):
+    class DriftEngine:
+        name = "drift"
+
+        def __init__(self, outcome_label="Saved v1", start_url="https://app.example/form"):
+            self.outcome_label = outcome_label
+            self.url = start_url
+            self.saved = False
+            self.repaired = False
+            self.actions = []
+
+        def observe(self, *, timeout):
+            lines = ['- button "Apply"']
+            if self.saved:
+                lines.append(f'- status "{self.outcome_label}"')
+            if self.repaired:
+                lines.append('- status "Repaired"')
+            return dict(id="obs", url=self.url, tree="\n".join(lines), frames=[], active_tab=1, tab_count=1)
+
+        def perform(self, action, *, timeout):
+            self.actions.append(action)
+            if action["op"] == "click" and action["target"].get("name") == "Apply":
+                self.saved = True
+            elif action["op"] == "click" and action["target"].get("name") == "Fix":
+                self.repaired = True
+            return {"ok": True}
+
+    cache_dir = tmp_path / "cache"
+    apply_btn = dict(by="role", value="button", name="Apply")
+
+    def initial_model(req, *, timeout):
+        if not req["history"]:
+            return {"action": dict(op="click", target=apply_btn)}
+        return {"done": True, "summary": "Applied"}
+
+    # 1. Record and confirm v1
+    with WebSession(DriftEngine("Saved v1"), name="heal", app_identity="app",
+                    executor=FunctionExecutor(initial_model),
+                    cache=CacheConfig(directory=cache_dir)) as s1:
+        s1.agent.act("Save form")
+        s1.verify(lambda: s1.engine.saved)
+
+    # 2. Outcome text drifted to "Saved v2": model concludes without repair -> self-heals!
+    with WebSession(DriftEngine("Saved v2"), name="heal", app_identity="app",
+                    executor=FunctionExecutor(lambda req, **_: {"done": True, "summary": "Applied v2"}),
+                    cache=CacheConfig(directory=cache_dir)) as s2:
+        r2 = s2.agent.act("Save form")
+        assert r2.cache["mode"] == "handoff"
+        assert r2.cache["reason"] == "end-mismatch"
+        assert "missing" in r2.cache["detail"]
+        s2.verify(lambda: s2.engine.saved)
+
+    # 3. Third run replays v2 with zero model calls!
+    with WebSession(DriftEngine("Saved v2"), name="heal", app_identity="app",
+                    executor=FunctionExecutor(lambda req, **_: pytest.fail("should replay")),
+                    cache=CacheConfig(directory=cache_dir)) as s3:
+        r3 = s3.agent.act("Save form")
+        assert r3.cache["mode"] == "replay" and r3.model_calls == 0
+        s3.verify(lambda: s3.engine.saved)
+
+    # 4. Wrong-context reports diagnostic detail without breaking execution
+    with WebSession(DriftEngine("Saved v2", start_url="https://app.example/other"), name="heal", app_identity="app",
+                    executor=FunctionExecutor(initial_model),
+                    cache=CacheConfig(directory=cache_dir, mode="read-only")) as s_wrong:
+        r_wrong = s_wrong.agent.act("Save form")
+        assert r_wrong.cache["mode"] == "miss" and r_wrong.cache["reason"] == "wrong-context"
+        assert "/form" in r_wrong.cache["detail"] and "/other" in r_wrong.cache["detail"]
+
+    # 5. Outcome drifted to "Saved v3" AND model dispatches a repair action -> evicts stale entry
+    def repair_model(req, *, timeout):
+        if any(item.get("action", {}).get("target", {}).get("name") == "Fix" for item in req["history"]):
+            return {"done": True, "summary": "Fixed"}
+        return {"action": dict(op="click", target=dict(by="role", value="button", name="Fix"))}
+
+    with WebSession(DriftEngine("Saved v3"), name="heal", app_identity="app",
+                    executor=FunctionExecutor(repair_model),
+                    cache=CacheConfig(directory=cache_dir)) as s4:
+        r4 = s4.agent.act("Save form")
+        assert r4.cache["mode"] == "handoff" and r4.cache["reason"] == "end-mismatch"
+        s4.verify(lambda: s4.engine.repaired)
+    assert list(cache_dir.glob("*.json")) == []
+
+
+def test_model_usage_cache_write_token_accounting_reasoning_and_app_log_status_text(monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from e2e_web import DeepSeekExecutor, models
+    from e2e_web.app_log import AppLog
+
+    secret = Secret("api_key", "VeryPrivateReasoningSecret99")
+    long_reason = f"Checked token {secret.value} " + ("detail " * 120)
+    responses = iter([
+        {
+            "choices": [{"message": {"content": '{"done":true,"summary":"ok"}', "reasoning_content": long_reason}}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 50, "cache_creation_input_tokens": 300},
+        },
+        {
+            "choices": [{"message": {"content": '{"passed":true,"reason":"ok"}'}}],
+            # Missing usage triggers adapter-upper-bound accounting
+        },
+    ])
+    monkeypatch.setattr(models, "urlopen", lambda req, *, timeout: BytesIO(json.dumps(next(responses)).encode()))
+    executor = DeepSeekExecutor(model="reason-model", api_key="test")
+    with WebSession(Engine(), name="usage-test", app_identity="app", executor=executor,
+                    secrets=(secret,), cache=CacheConfig(mode="off")) as s:
+        s.agent.act("Check state")
+        s.agent.assert_("State looks good")
+        assert s.steps[0].model_usage["cache_write_tokens"] == 300
+        assert "token_accounting" not in s.steps[0].model_usage
+        assert secret.value not in s.steps[0].reasoning
+        assert "<secret:api_key>" in s.steps[0].reasoning
+        assert len(s.steps[0].reasoning.encode()) <= 600
+        assert s.steps[1].model_usage["token_accounting"] == "adapter-upper-bound"
+        assert s.total_usage["token_accounting"] == "adapter-upper-bound"
+
+    # AppLog appends status_text when present, omits when absent/empty
+    log = AppLog()
+    log._response(SimpleNamespace(status=500, status_text="Internal Server Error",
+                                  url="https://app.example/api", request=SimpleNamespace(method="POST")))
+    log._response(SimpleNamespace(status=502, status_text="",
+                                  url="https://app.example/gw", request=SimpleNamespace(method="GET")))
+    assert [e["text"] for e in log.snapshot()] == [
+        "POST https://app.example/api 500 Internal Server Error",
+        "GET https://app.example/gw 502",
+    ]
+
+
+def test_redaction_handles_serialized_fragments_and_known_markers():
+    import base64
+    from e2e_web._utils import Ledger
+
+    ledger = Ledger()
+    ledger.register(Secret("apiKey", 'Tést "Key"\tLongValue'))
+    ledger.register_redaction("api", "short")
+    assert ledger.redact("<secret:apiKey> api") == "<secret:apiKey> <secret:short>"
+    assert ledger.redact(r"T%C3%A9ST+&quot;KEY&quot;\u0009LONGVALUE") == "<secret:apiKey>"
+    assert ledger.redact_cut("prefix TÉST \"Ke") == "prefix <secret:apiKey>"
+    encoded = base64.urlsafe_b64encode(b"Key\" LongValue").decode().rstrip("=")
+    assert ledger.redact_fragments("pre" + encoded) == "<secret:apiKey>"
+    encoded_value = base64.b64encode('Tést "Key"\tLongValue'.encode()).decode()
+    assert ledger.redact("other" + encoded_value) == "<secret:apiKey>"
+
+
+def test_model_batches_actions_and_writes_a_redacted_devtools_trace(tmp_path):
+    secret = Secret("wire", "ProviderPrivateValue123")
+    engine = Engine()
+    hooks = []
+    requests = []
+
+    def decide(request, *, timeout):
+        requests.append(request)
+        if not request["history"]:
+            return {"actions": [dict(op="fill", target=target(), value="hello"),
+                                dict(op="click", target=target("button", "Apply"))]}
+        return {"done": True, "summary": secret.value}
+
+    with WebSession(engine, name="batch", app_identity="app", executor=FunctionExecutor(decide),
+                    artifacts_dir=tmp_path, trace_models=True, secrets=(secret,),
+                    cache=CacheConfig(mode="off")) as session:
+        result = session.agent.act("Apply input", {"value": "hello"},
+                                   on_action=lambda action: hooks.append(action["action"]["op"]))
+        assert (result.actions, result.model_calls) == (2, 2)
+        assert "ProviderPrivateValue" not in result.summary
+        assert hooks == ["fill", "click"]
+        assert {event["category"] for event in session.steps[-1].events} >= {"model", "engine", "observation"}
+
+    raw = (tmp_path / "ai-trace.json").read_text()
+    assert secret.value not in raw
+    trace = json.loads(raw)
+    assert len(trace["runs"]) == 1 and len(trace["steps"]) == 2
+    assert all(step["run_id"] == trace["runs"][0]["id"] for step in trace["steps"])
+    assert json.loads(trace["steps"][1]["output"])["summary"] == "<secret:wire>"
+
+
+def test_extract_projects_schema_and_validates_the_original_rules():
+    requests = []
+
+    def extract(request, *, timeout):
+        requests.append(request)
+        assert request["schema"] == {"type": "string"}
+        return {"value": "no"} if len(requests) == 1 else {"value": "OK-123"}
+
+    with WebSession(Engine(), name="extract", app_identity="app", judge=FunctionExecutor(extract),
+                    cache=CacheConfig(mode="off")) as session:
+        assert session.agent.extract("Read code", schema={"type": "string", "pattern": "^OK-"}) == "OK-123"
+    assert len(requests) == 2
+
+
+def test_before_action_hook_error_is_not_retried_by_the_model():
+    def reject(event):
+        raise E2EError("ACTION_FAILED", "blocked by the hook")
+
+    calls = []
+
+    def decide(request, *, timeout):
+        calls.append(request)
+        return {"action": dict(op="click", target=target("button", "Apply"))}
+
+    with WebSession(Engine(), name="hooks", app_identity="app", executor=FunctionExecutor(decide),
+                    cache=CacheConfig(mode="off")) as session:
+        with pytest.raises(E2EError, match="blocked by the hook"):
+            session.agent.act("Apply", on_before_action=reject)
+        assert len(calls) == 1 and not session.engine.actions

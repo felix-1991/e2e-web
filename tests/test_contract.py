@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 
 import pytest
 
@@ -74,6 +75,49 @@ def record(make_session):
         session.agent.assert_("Input was applied")
 
 
+def test_named_cache_and_live_override_keep_independent_occurrences(make_session):
+    instruction, params = "Apply input", {"value": "first"}
+    with make_session() as session:
+        recorded = session.agent.act(instruction, params, cache_key="checkout")
+        session.verify(lambda: session.engine.result == "Applied first")
+
+    with make_session() as session:
+        live = session.agent.act(instruction, params, cache=False)
+        assert live.cache["mode"] == "off"
+        session.engine.value = session.engine.result = ""
+        replay = session.agent.act(instruction, params, cache_key="checkout")
+        assert replay.cache["mode"] == "replay"
+        assert replay.cache["key"] == recorded.cache["key"]
+        separate = session.agent.act(instruction, params, cache_key="profile")
+        assert separate.cache["mode"] == "miss"
+        assert separate.cache["key"] != recorded.cache["key"]
+        with pytest.raises(E2EError, match="cache_key"):
+            session.agent.act(instruction, params, cache_key="checkout", cache=False)
+
+
+def test_screen_pause_calls_host_without_consuming_session_budget(make_session):
+    calls = []
+
+    def hold(session):
+        time.sleep(0.15)
+        calls.append(session.observe()["url"])
+
+    with make_session(timeout=0.10, on_pause=hold) as session:
+        session.screen.pause()
+        assert session.observe()["url"] == calls[0]
+        with pytest.raises(E2EError, match="active operation"):
+            session.expect_poll(session.screen.pause).to_be_none()
+        with pytest.raises(E2EError, match="root screen"):
+            session.screen.frame_locator("iframe").pause()
+    assert len(calls) == 1
+
+
+def test_screen_pause_without_host_hook_is_a_noop(make_session):
+    with make_session() as session:
+        session.screen.pause()
+        assert not session.steps
+
+
 def test_verified_replay_and_live_judgment(make_session):
     record(make_session)
     with make_session() as session:
@@ -116,14 +160,14 @@ def test_replay_follows_the_app_to_another_deployment(make_session):
 
 
 @pytest.mark.parametrize("follow_up", [False, True])
-def test_replay_stops_when_navigation_lands_at_a_different_origin(make_session, follow_up):
+def test_strict_replay_stops_when_navigation_lands_at_a_different_origin(make_session, tmp_path, follow_up):
     actions = [{"op": "navigate", "url": "https://app.example/next"}]
     if follow_up:
         actions.append(dict(op="click", target=target("button", "Apply")))
     with make_session() as first:
         first.agent.act("Navigate", {"actions": actions})
         first.verify(lambda: first.engine.url.endswith("/next"))
-    with make_session() as second:
+    with make_session(cache=CacheConfig(directory=tmp_path / "cache", strict=True)) as second:
         perform = second.engine.perform
 
         def redirect(action, *, timeout):
@@ -265,6 +309,46 @@ def test_deadline_cancellation_and_budgets(make_session):
             session.agent.act("Cannot raise ceiling", max_model_calls=10000)
 
 
+@pytest.mark.parametrize(("ops", "calls_until_stop"), [(("observe",), 12), (("A", "B"), 8)])
+def test_agent_warns_and_stops_a_stalled_observation_or_action_cycle(make_session, ops, calls_until_stop):
+    calls = []
+
+    def decide(request, *, timeout):
+        op = ops[len(calls) % len(ops)]
+        calls.append(request)
+        action = dict(op="observe") if op == "observe" else dict(op="fill", target=target(), value=op)
+        return {"action": action}
+
+    with make_session(executor=FunctionExecutor(decide), cache=CacheConfig(mode="off")) as session:
+        if len(ops) > 1:
+            session.engine.value = ops[-1]
+        with pytest.raises(E2EError, match="STEP_NO_CONCLUSION"):
+            session.agent.act("Complete the task")
+        assert len(calls) == calls_until_stop
+        assert all(request["force_conclude"] for request in calls[-2:])
+        assert any("notice" in item for item in calls[-1]["history"])
+
+
+def test_keyboard_progress_through_a_combobox_does_not_count_as_a_loop(make_session):
+    def decide(request, *, timeout):
+        active = request["observation"]["nodes"][0]["active_descendant"]
+        if active == "Item 6":
+            return {"done": True}
+        return {"action": dict(op="press", value="ArrowDown")}
+
+    with make_session(executor=FunctionExecutor(decide), cache=CacheConfig(mode="off")) as session:
+        engine = session.engine
+        observe = engine.observe
+
+        def current_option(*, timeout):
+            return dict(observe(timeout=timeout), nodes=[
+                dict(id="picker", role="combobox", active_descendant=f"Item {len(engine.actions)}", focused=True)
+            ])
+
+        engine.observe = current_option
+        assert session.agent.act("Move to the final option").actions == 6
+
+
 def test_act_once_stops_after_dispatch_and_repairs_a_premature_done(make_session):
     action = dict(op="fill", target=target(), value="first")
     calls = []
@@ -300,10 +384,9 @@ def test_act_once_replays_its_own_recording_without_repeating_side_effects(make_
     with make_session() as session:
         perform = session.engine.perform
         session.engine.perform = lambda act, *, timeout: perform({**act, "value": "changed"}, timeout=timeout)
-        with pytest.raises(ReplayStale, match="end-state"):
-            session.agent.act_once("Fill the input", params)
+        result = session.agent.act_once("Fill the input", params)
+        assert (result.actions, result.model_calls, result.cache["mode"]) == (1, 1, "handoff")
         assert len(session.engine.actions) == 1
-        assert session.steps[-1].model_calls == 0
 
 
 def test_judgment_and_extract_repair_once(make_session):
@@ -314,6 +397,21 @@ def test_judgment_and_extract_repair_once(make_session):
         value = session.agent.extract("count", schema={"type": "object", "properties": {"total": {"type": "integer"}}, "required": ["total"]})
         assert value == {"total": 3}
         assert session.steps[-1].model_calls == 2
+
+
+@pytest.mark.parametrize("first_reply, expected_calls", [("Checkout", 1), (42, 2)])
+def test_extract_defaults_to_validated_text(make_session, first_reply, expected_calls):
+    requests = []
+
+    def decide(request, *, timeout):
+        requests.append(request)
+        return {"value": "Checkout" if "repair" in request else first_reply}
+
+    with make_session(executor=FunctionExecutor(decide)) as session:
+        assert session.agent.extract("Read the main heading") == "Checkout"
+        assert session.steps[-1].model_calls == expected_calls
+
+    assert [request["schema"] for request in requests] == [{"type": "string"}] * expected_calls
 
 
 def test_agent_methods_inherit_session_vision_and_allow_an_explicit_override(make_session, monkeypatch):
@@ -507,8 +605,8 @@ def test_insufficient_call_budget_preserves_a_verified_recording(make_session):
 def test_failed_parameter_validation_does_not_register_a_secret(make_session):
     with make_session() as session:
         with pytest.raises(E2EError, match="INVALID_ARGUMENT"):
-            session.agent.act("Fill", {"secret": Secret("code", "old"), "bad": object()})
-        session.agent.act("Apply input", {"value": "first", "secret": Secret("code", "new")})
+            session.agent.act("Fill", {"secret": Secret("code", "old-value"), "bad": object()})
+        session.agent.act("Apply input", {"value": "first", "secret": Secret("code", "new-value")})
         assert session.engine.result == "Applied first"
 
 

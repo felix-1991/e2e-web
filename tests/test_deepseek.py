@@ -6,6 +6,7 @@ import pytest
 
 from e2e_web import DeepSeekExecutor, E2EError
 from e2e_web import models
+from e2e_web.screen_update import ScreenPresenter
 
 
 def test_deepseek_json_options_auth_and_reasoning_response(monkeypatch):
@@ -47,6 +48,86 @@ def test_model_options_cannot_replace_harness_messages():
         DeepSeekExecutor(model='model',api_key='fake',request_options={'messages':[]})
 
 
+def test_native_function_calls_keep_the_stateful_receipt_and_map_refs(monkeypatch):
+    executor = DeepSeekExecutor(model="local", api_key="fake", native_tools=True, thinking=True)
+    requests = []
+
+    def post(body, headers, timeout):
+        document = json.loads(body)
+        requests.append(document)
+        assert document["tool_choice"] == "auto"
+        assert "response_format" not in document
+        if len(requests) == 1:
+            name, args = "web_action", {"action": {"op": "click", "target": {
+                "by": "ref", "value": "n1", "observation": "first"}}}
+        else:
+            assistant, receipt = document["messages"][-3:-1]
+            assert assistant["reasoning_content"] == "private reasoning"
+            assert receipt["role"] == "tool" and receipt["tool_call_id"] == "call-1"
+            assert assistant["tool_calls"][0]["id"] == receipt["tool_call_id"]
+            name, args = "complete_step", {"summary": "Saved"}
+        return json.dumps({"choices": [{"message": {"content": None,
+            "reasoning_content": "private reasoning", "tool_calls": [
+                {"type": "function", "id": f"call-{len(requests)}",
+                 "function": {"name": name, "arguments": json.dumps(args)}},
+            ]}}]}).encode()
+
+    monkeypatch.setattr(executor, "_post", post)
+    screen = dict(id="first", nodes=[dict(id="actual-node", role="button")])
+    context = models._model_step.set(({}, True, ScreenPresenter()))
+    try:
+        request = dict(kind="act", stateful=True, history=[], observation=screen)
+        result = executor.complete(request, timeout=2)
+        assert result["action"]["target"]["value"] == "actual-node"
+        assert executor.complete(dict(request, observation=dict(screen, id="next"),
+                                      history=[result]), timeout=2) == {"done": True, "summary": "Saved"}
+    finally:
+        models._model_step.reset(context)
+
+
+@pytest.mark.parametrize(("kind", "explore", "single", "name", "args", "expected"), [
+    ("act", False, True, "complete_step", {"summary": "done"}, None),
+    ("assert", False, False, "web_action", {"action": {"op": "click"}}, None),
+    ("assert", False, False, "verdict", {"passed": True, "reason": "Shown"}, {"passed": True, "reason": "Shown"}),
+    ("extract", False, False, "extract_value", {"value": {"count": 2}}, {"value": {"count": 2}}),
+])
+def test_native_function_choices_match_the_step(monkeypatch, kind, explore, single, name, args, expected):
+    executor = DeepSeekExecutor(model="local", api_key="fake", native_tools=True)
+
+    def post(body, headers, timeout):
+        document = json.loads(body)
+        assert document["tool_choice"] == "required"
+        names = {tool["function"]["name"] for tool in document["tools"]}
+        assert (name in names) == (expected is not None)
+        return json.dumps({"choices": [{"message": {"tool_calls": [
+            {"type": "function", "id": "call-1", "function": {"name": name, "arguments": json.dumps(args)}},
+        ]}}]}).encode()
+
+    monkeypatch.setattr(executor, "_post", post)
+    request = dict(kind=kind, explore=explore, single_action=single, observation={})
+    if expected is None:
+        with pytest.raises(E2EError, match="MODEL_OUTPUT_INVALID"):
+            executor.complete(request, timeout=2)
+    else:
+        assert executor.complete(request, timeout=2) == expected
+
+
+def test_native_parallel_calls_are_grouped_into_one_action_batch(monkeypatch):
+    executor = DeepSeekExecutor(model="local", api_key="fake", native_tools=True)
+    calls = [
+        {"type": "function", "id": str(index),
+         "function": {"name": "web_action", "arguments": '{"action":{"op":"observe"}}'}}
+        for index in range(2)
+    ]
+    response = json.dumps({"choices": [{"message": {"tool_calls": calls}}]}).encode()
+    monkeypatch.setattr(executor, "_post", lambda *args: response)
+    assert executor.complete({"kind": "act", "observation": {}}, timeout=2) == {
+        "actions": [{"op": "observe"}, {"op": "observe"}],
+    }
+    with pytest.raises(E2EError, match="MODEL_OUTPUT_INVALID"):
+        executor.complete({"kind": "act", "observation": {}, "single_action": True}, timeout=2)
+
+
 @pytest.mark.parametrize(("kind", "explore", "expected"), [
     ("assert", False, '"passed"'), ("extract", False, "schema"), ("assert", True, "scroll_find"),
 ])
@@ -78,6 +159,44 @@ def test_compact_geometry_and_select_options_preserve_evidence():
     assert models._model_observation(view, {"control": "n1"})["nodes"][0]["options"][-1]["index"] == 93
     assert view["nodes"][0]["bounds"] == bounds and "disabled" in options[0]
     assert len(models.canonical(compact)) < 0.7 * len(models.canonical(view))
+
+
+def test_stateful_iframe_updates_keep_frame_paths_and_aliases_for_disappeared_controls(monkeypatch):
+    requests = []
+    executor = DeepSeekExecutor(model="local", api_key="fake")
+
+    def post(body, headers, timeout):
+        turns = [json.loads(message["content"]) for message in json.loads(body)["messages"]
+                 if message["role"] == "user"]
+        requests.append(turns[-1])
+        return json.dumps({"choices": [{"message": {"content": json.dumps({"done": True})}}]}).encode()
+
+    monkeypatch.setattr(executor, "_post", post)
+    frame = ["iframe >> nth=0"]
+    target = dict(by="ref", value="child/control", observation="first")
+    observation = dict(id="first", frames=[dict(frame=frame, tree="frame evidence")], nodes=[
+        dict(id="root", role="document"),
+        dict(id="boundary", role="iframe"),
+        dict(id="child/control", role="button", frame=frame, parent_id="boundary"),
+        dict(id="child/result", role="status", frame=frame, parent_id="boundary"),
+    ])
+    token = models._model_step.set(({}, True, ScreenPresenter()))
+    try:
+        request = dict(kind="act", instruction="Update the panel", stateful=True, history=[], observation=observation)
+        executor.complete(request, timeout=1)
+        executor.complete(dict(request, history=[dict(action=dict(op="click", target=target))],
+                               action_effect="Check the outcome before retrying.",
+                               observation=dict(observation, id="second",
+                                                nodes=[node for node in observation["nodes"]
+                                                       if node["id"] != "child/control"])), timeout=1)
+    finally:
+        models._model_step.reset(token)
+    assert requests[0]["observation"]["nodes"][2]["frame_index"] == 0
+    update = requests[1]["observation"]
+    assert update["frames"] == [{"frame": frame}]
+    assert update["changes"]["removed"] == ["n3"]
+    assert requests[1]["history"][0]["action"]["target"]["value"] == "n3"
+    assert requests[1]["action_effect"] == "Check the outcome before retrying."
 
 
 def test_partial_native_projection_keeps_frame_failure_and_truncation():

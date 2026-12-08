@@ -4,7 +4,7 @@ e2e-web 是基于 Python Playwright 的同步网页自动化 SDK。你可以直�
 
 ## 快速开始
 
-需要 Python 3.11 或更新版本，以及 uv。[uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)
+需要 Python 3.11 或更新版本、Playwright 1.51 或更新版本（随 SDK 自动安装），以及 uv。[uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)
 
 以 `e2e-web` 为名的发行包在 PyPI 上架后，可在新建的工作目录运行以下命令。现有源码副本可进入「运行仓库示例」按源码安装。
 
@@ -26,7 +26,7 @@ from e2e_web import Web
 
 with Web() as web, web.session(name="quickstart", app_identity="local-demo") as session:
     session.page.set_content('<label>Name <input type="text"></label>')
-    name = session.page.get_by_label("Name")
+    name = session.screen.get_by_label("Name")
     name.fill("Ada")
     session.expect(name).to_have_value("Ada")
 
@@ -87,10 +87,10 @@ print(result)
 
 | 需求 | 接口 |
 | --- | --- |
-| 用定位器操作控件，精确核对值或文本 | `session.page`、`session.expect()` |
+| 用定位器操作控件，精确核对值、文本或视觉基线 | `session.screen`、`session.expect()`、`session.expect_soft()`、`session.expect_poll()` |
 | 用自然语言描述操作和完成条件 | `session.agent.act()` |
 | 等待异步加载，判断页面是否符合预期 | `session.agent.wait_for()`、`session.agent.assert_()` |
-| 提取符合 JSON Schema 或 Pydantic 模型的数据 | `session.agent.extract()` |
+| 提取文本，或用 JSON Schema / Pydantic 模型提取结构化数据 | `session.agent.extract()` |
 
 SDK 的超时单位为秒，原生 Playwright 方法的超时单位为毫秒。示例在会话结束时把步骤记录写到 `.e2e/evidence/search/steps.json`。
 
@@ -152,7 +152,7 @@ def test_profile_form(page):
 
 ## 参考资料
 
-- 浏览器和模型配置、Agent 接口、视觉、缓存、证据与错误处理。[使用参考](docs/usage.md)
+- 浏览器和模型配置、确定性断言与路由、Agent 接口、视觉、录屏、缓存、托管 CDP 与错误处理。[使用参考](docs/usage.md)
 - 上游能力对照和 executor 请求与响应协议。[Web 能力对照](ALIGNMENT.md)
 - SDK 基于 Python Playwright 实现，并参考了上游 `@e2e-dev/web` 的浏览器与 Agent 语义。[上游 e2e 项目](https://github.com/e2e-inc/e2e)
 

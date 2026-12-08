@@ -2,11 +2,14 @@
 
 import json
 import os
+import re
+import zlib
 
 import pytest
 
 from e2e_web import AgentConfig, CacheConfig, E2EError, FunctionExecutor, ObservationConfig, ReplayStale, Secret, Web
 from e2e_web._utils import canonical
+from e2e_web.image import _header, _unfilter
 
 pytestmark = [pytest.mark.browser, pytest.mark.skipif(os.getenv('E2E_WEB_BROWSER_TESTS') != '1', reason='enable browser tests')]
 
@@ -47,6 +50,8 @@ def latest_model_request(messages):
                     nodes[item["id"]].pop(key, None)
             for node_id in changes.get('removed', []):
                 nodes.pop(node_id, None)
+            if 'order' in changes:
+                nodes = {node_id: nodes[node_id] for node_id in changes['order']}
         prior = request or {}
         history = prior.get("history", []) + payload.get("history", [])
         request = {**prior, **payload, "history": history,
@@ -180,6 +185,90 @@ def test_closed_roots_refs_and_secret_authorization(host):
         s.expect(s.page.locator('#outer')).to_have_attribute('saved', 'true')
 
 
+def test_parser_created_closed_roots_support_observation_actions_and_replay(host):
+    from html import escape
+
+    frame = '''<div id="inner"><template shadowrootmode="closed">
+        <span id="label">Apply changes</span>
+        <button data-testid="apply" aria-labelledby="label" onclick="window.applied = (window.applied || 0) + 1">?</button>
+        <label for="quantity">Qty <input value="5"> items</label><input id="quantity" data-testid="quantity">
+        </template></div>'''
+    body = f'''<div id="outer"><template shadowrootmode="closed">
+        <iframe title="Editor" srcdoc="{escape(frame, quote=True)}"></iframe></template></div>'''
+    with host.session(name='declarative-closed', app_identity='app') as s:
+        s.page.route('https://app.example/', lambda route: route.fulfill(content_type='text/html', body=body))
+        s.page.goto('https://app.example/')
+        view = s.observe()
+        assert s.page.locator('#outer').evaluate('el => el.shadowRoot') is None
+        child = s.page.frames[1]
+        assert child.locator('#inner').evaluate('el => el.shadowRoot') is None
+        button = next(node for node in view['nodes'] if node['test_id'] == 'apply')
+        assert button['name'] == 'Apply changes'
+        assert button['parent_id'] == next(node['id'] for node in view['nodes'] if node['role'] == 'iframe')
+        action = dict(op='click', target=ref(view, 'Apply changes'))
+        recorded = s.engine.record_action(action)
+        s.engine.perform(action, timeout=2)
+        for descriptor in (dict(by='role', value='button', name='Apply changes'), dict(by='test_id', value='apply')):
+            s.engine.perform(dict(op='click', target=dict(descriptor, frame=button['frame'])), timeout=2)
+        s.engine.perform(dict(op='fill', target=dict(by='label', value='Qty items', frame=button['frame']),
+                              value='42'), timeout=2)
+        assert child.evaluate('window.applied') == 3
+        assert next(node['value'] for node in s.observe()['nodes'] if node['test_id'] == 'quantity') == '42'
+        s.page.reload()
+        s.engine.perform(recorded, timeout=2)
+        assert s.page.frames[1].evaluate('window.applied') == 1
+
+
+@pytest.mark.parametrize('during_capture', [False, True])
+def test_declarative_closed_secure_field_is_masked_before_observation(host, monkeypatch, during_capture):
+    markup = '''<div><template shadowrootmode="closed">
+      <input aria-label="Code" autocomplete="one-time-code" value="private-otp"
+        style="position:fixed;left:30px;top:40px;width:150px;height:30px;background:white">
+      </template></div>'''
+    with host.session(name='closed-mask', app_identity='app') as s:
+        s.page.set_content('<div id="host"></div>')
+        def create_root():
+            s.page.locator('#host').evaluate('(el, html) => el.setHTMLUnsafe(html)', markup)
+
+        attempts = 0
+        if during_capture:
+            capture = s.page.screenshot
+
+            def insert_root_then_capture(**options):
+                nonlocal attempts
+                if attempts == 0:
+                    create_root()
+                attempts += 1
+                return capture(**options)
+
+            monkeypatch.setattr(s.page, 'screenshot', insert_root_then_capture)
+        else:
+            create_root()
+        image = s.engine.screenshot(timeout=2)
+        assert not during_capture or attempts == 2
+        assert screenshot_pixel(image, 35, 45) == bytes(3)
+        observed = s.observe()
+        assert next(node for node in observed['nodes'] if node['name'] == 'Code')['value'] == '<masked>'
+        assert 'private-otp' not in canonical(observed)
+
+
+def test_borrowed_chromium_recovers_already_parsed_closed_roots(host):
+    with host._browser.new_context() as context:
+        page = context.new_page()
+        page.set_content('''<div id="widget"><template shadowrootmode="closed">
+            <button onclick="window.clicked=true">Already parsed</button>
+            <input aria-label="Password" type="password" value="already-private">
+            </template></div>''')
+        with Web.attach(page, name='borrowed-declarative', app_identity='app') as s:
+            view = s.observe()
+            s.engine.perform(dict(op='click', target=ref(view, 'Already parsed')), timeout=2)
+            assert page.evaluate('window.clicked')
+            assert page.locator('#widget').evaluate('el => el.shadowRoot') is None
+            assert 'already-private' not in canonical(view)
+            with pytest.raises(E2EError, match='POLICY_DENIED'):
+                s.engine.screenshot(timeout=2)
+
+
 def test_stable_ids_but_stale_observation_and_detached_node_are_rejected(host):
     with host.session(name='refs', app_identity='app', cache=CacheConfig(mode='off')) as s:
         s.page.set_content('<button>Save</button>')
@@ -209,9 +298,10 @@ def test_ref_recording_relocates_after_dom_reorder_and_refuses_ambiguity(host, t
     assert result.model_calls == 0 and len(calls) == 2
     trace=json.loads(next((tmp_path/'cache').glob('*.json')).read_text())
     assert trace['actions'][0]['target']['by'] == 'semantic'
-    with host.session(**options) as s:
+    strict_options = dict(options, cache=CacheConfig(directory=tmp_path/'cache', strict=True))
+    with host.session(**strict_options) as s:
         s.page.set_content('<button>Save</button><button>Save</button>')
-        with pytest.raises(E2EError, match='REPLAY_STALE'):
+        with pytest.raises(ReplayStale, match='ambiguous'):
             s.agent.act('Save changes')
 
 
@@ -251,7 +341,7 @@ def test_replay_refuses_cached_text_when_target_becomes_one_time_code(host, tmp_
     cache = CacheConfig(directory=tmp_path, mode='read-write')
     with host.session(name='otp', app_identity='app', executor=FunctionExecutor(decide), cache=cache) as s:
         s.page.set_content('<label>Code <input></label>')
-        s.agent.act('Enter the test code')
+        s.agent.act_once('Enter the test code')
         s.expect(s.page.get_by_label('Code')).to_have_value('123456')
     assert len(list(tmp_path.glob('*.json'))) == 1
 
@@ -259,8 +349,90 @@ def test_replay_refuses_cached_text_when_target_becomes_one_time_code(host, tmp_
     with host.session(name='otp', app_identity='app', cache=strict) as s:
         s.page.set_content('<label>Code <input autocomplete="one-time-code"></label>')
         with pytest.raises(ReplayStale, match='one-time-code'):
-            s.agent.act('Enter the test code')
+            s.agent.act_once('Enter the test code')
         assert s.page.get_by_label('Code').input_value() == ''
+
+
+@pytest.mark.parametrize('op, codes', [('type', ('582914', '704531')), ('press', ('6', '7'))])
+def test_a_replayed_prefix_leaves_the_focused_one_time_code_live(host, tmp_path, op, codes):
+    events = []
+    cache = CacheConfig(directory=tmp_path, mode='read-write')
+    for i, code in enumerate(codes):
+        def decide(request, *, timeout):
+            history = request['history']
+            if any(item.get('action', {}).get('op') == op for item in history):
+                assert history[-1]['action']['value'] == '<masked>'
+                return {'done': True, 'summary': f'Entered {code}'}
+            if any(node.get('purpose') == 'one-time-code' for node in request['observation']['nodes']):
+                return {'action': dict(op=op, value=code)}
+            return {'action': dict(op='click', target=ref(request['observation'], 'Open code form'))}
+
+        with host.session(name='otp-prefix', app_identity='app', executor=FunctionExecutor(decide),
+                          agent=AgentConfig(on_action=events.append), cache=cache) as s:
+            s.page.set_content('''<button onclick="document.querySelector('#form').hidden=false;
+                    document.querySelector('#code').focus()">Open code form</button>
+                <div hidden id="form"><input id="code" aria-label="Code" autocomplete="one-time-code"
+                    oninput="document.querySelector('#output').textContent='Entered '+this.value">
+                    <p class="displayed-code"></p></div>
+                <p id="output" role="status"></p>''')
+            s.page.locator('.displayed-code').evaluate("(el, code) => el.textContent = 'Code ' + code", code)
+            result = s.agent.act('Open the code form and enter this run’s code')
+            s.expect(s.page.get_by_label('Code')).to_have_value(code)
+            if i:
+                assert result.cache['mode'] == 'handoff' and result.cache['reason'] == 'gap'
+    raw_trace = next(tmp_path.glob('*.json')).read_text()
+    trace = json.loads(raw_trace)
+    assert trace['actions'][-1] == {'op': 'gap', 'reason': 'one-time-code'}
+    assert trace['appeared'] == [] and trace['gone'] == []
+    if op == 'type':
+        assert all(code not in raw_trace for code in codes)
+    assert [event['action']['value'] for event in events if event['action']['op'] == op] == ['<masked>'] * 2
+
+
+def test_wait_for_judges_a_page_change_before_the_interval(host):
+    seen = []
+    with host.session(name='wait-change', app_identity='app') as s:
+        s.page.set_content('<p role="status">Loading</p>')
+
+        def judge(request, *, timeout):
+            seen.append(request['observation']['tree'])
+            if len(seen) == 1:
+                s.page.evaluate("() => { setTimeout(() => document.querySelector('p').textContent = 'Ready', 280); }")
+                return {'passed': False}
+            return {'passed': 'Ready' in seen[-1]}
+
+        s.judge = FunctionExecutor(judge)
+        s.agent.wait_for('Ready is visible', interval=5, timeout=3, max_model_calls=2)
+        assert len(seen) == 2 and 'Ready' in seen[-1]
+
+
+def test_wait_for_does_not_spend_model_calls_on_an_unchanged_page(host):
+    with host.session(name='wait-static', app_identity='app',
+                      executor=FunctionExecutor(lambda req, **kw: {'passed': False})) as s:
+        s.page.set_content('<p role="status">Loading</p>')
+        with pytest.raises(E2EError, match='STEP_TIMEOUT'):
+            s.agent.wait_for('Ready is visible', interval=0.1, timeout=0.8, max_model_calls=2)
+        assert s.steps[-1].model_calls == 1
+
+
+def test_wait_for_uses_pixel_changes_when_vision_is_enabled(host):
+    images = []
+    with host.session(name='wait-pixels', app_identity='app') as s:
+        s.page.set_content('<canvas></canvas>')
+
+        def judge(request, *, timeout):
+            images.append(request['screenshot'])
+            if len(images) == 1:
+                s.page.evaluate("""() => { setTimeout(() => {
+                    const ctx = document.querySelector('canvas').getContext('2d');
+                    ctx.fillRect(20, 20, 40, 40);
+                }, 280); }""")
+                return {'passed': False}
+            return {'passed': images[-1] != images[0]}
+
+        s.judge = FunctionExecutor(judge)
+        s.agent.wait_for('Canvas has been drawn', interval=5, timeout=3, max_model_calls=2, vision=True)
+        assert len(images) == 2
 
 
 def test_observation_limits_and_offscreen_scroll_to(host):
@@ -334,6 +506,68 @@ def test_coordinate_action_replays_only_on_matching_pixels(host, tmp_path, op, e
             s.expect(s.page.get_by_role('status')).to_have_text(event)
 
 
+@pytest.mark.parametrize('op', ['click_at', 'hover_at', 'drag_at'])
+def test_coordinate_replay_follows_the_control_and_refuses_an_overlay(host, tmp_path, op):
+    def decide(request, *, timeout):
+        assert not replay
+        if request['history']:
+            assert all('error' not in receipt for receipt in request['history'])
+            return {'done': True}
+        visual = request['visual']
+
+        def point(label):
+            node = next(n for n in request['observation']['nodes'] if n['name'] == label)
+            box = node['bounds']
+            return [int((box[axis] + box[size] / 4) * visual['scale'])
+                    for axis, size in [('x', 'width'), ('y', 'height')]]
+
+        x, y = point('Source')
+        action = dict(op=op, x=x, y=y, screenshot=visual['id'])
+        if op == 'drag_at':
+            action['to_x'], action['to_y'] = point('Destination')
+        return {'action': action}
+
+    for replay, covered in [(False, False), (True, False), (True, True)]:
+        cache = CacheConfig(directory=tmp_path, mode='read-only' if replay else 'read-write', strict=replay)
+        with host.session(name='relative-points', app_identity='app', executor=FunctionExecutor(decide), cache=cache,
+                          context_options={'viewport': {'width': 650 if replay else 800, 'height': 480}}) as s:
+            left, size = (310, 120) if replay else (40, 80)
+            s.page.set_content(f'''<style>
+                button {{ position:absolute;left:{left}px;top:80px;width:{size}px;height:{size}px; }}
+                #destination {{ top:260px }} #cover {{ z-index:2 }}
+                </style><button id="source">Source</button><button id="destination">Destination</button>
+                {'<button id="cover">Overlay</button>' if covered else ''}<output></output>''')
+            s.page.evaluate('''op => {
+                const output = document.querySelector('output');
+                const source = document.querySelector('#source');
+                const destination = document.querySelector('#destination');
+                const quarter = event => {
+                    const box = event.currentTarget.getBoundingClientRect();
+                    return Math.abs((event.clientX - box.left) / box.width - .25) < .04;
+                };
+                if (op === 'drag_at') {
+                    let started = false;
+                    source.onpointerdown = e => { started = quarter(e); };
+                    destination.onpointerup = e => { if (started && quarter(e)) output.value = 'Applied'; };
+                } else {
+                    source.addEventListener(op === 'click_at' ? 'click' : 'pointerenter',
+                        e => { if (quarter(e)) output.value = 'Applied'; });
+                }
+                document.querySelector('#cover')?.addEventListener('pointerdown', () => output.value = 'Overlay hit');
+            }''', op)
+            if covered:
+                with pytest.raises(ReplayStale):
+                    s.agent.act('Apply the coordinate interaction', vision=True, timeout=8)
+                assert s.page.locator('output').text_content() == ''
+                continue
+            result = s.agent.act('Apply the coordinate interaction', vision=True, timeout=8)
+            assert result.model_calls == (0 if replay else 2)
+            s.expect(s.page.locator('output')).to_have_text('Applied')
+        trace = json.loads(next(tmp_path.glob('*.json')).read_text())
+        assert len(trace['actions'][0]['point_anchors']) == (2 if op == 'drag_at' else 1)
+        assert 'end_pixels' not in trace
+
+
 
 def test_agent_resize_viewport_updates_responsive_observation_and_invalidates_pixels(host, tmp_path):
     narrow = {'width': 390, 'height': 640}
@@ -363,7 +597,8 @@ def test_agent_resize_viewport_updates_responsive_observation_and_invalidates_pi
         with pytest.raises(E2EError, match='NODE_STALE'):
             s.engine.perform(dict(op='hover_at', x=15, y=15, screenshot=visual['id']), timeout=3)
         s.expect(s.page.get_by_role('button', name='Mobile menu')).to_be_visible()
-    assert not list(tmp_path.glob('*.json'))
+    trace = json.loads(next(tmp_path.glob('*.json')).read_text())
+    assert any(action['op'] == 'resize_viewport' for action in trace['actions'])
 
 
 def test_visual_staleness_bounds_drag_and_type(host):
@@ -388,6 +623,32 @@ def test_visual_staleness_bounds_drag_and_type(host):
         _, visual=s.engine.capture_vision(timeout=3)
         s.engine.perform(dict(op='drag_at',x=300,y=150,to_x=400,to_y=200,screenshot=visual['id']),timeout=3)
         assert s.page.evaluate('window.drags') > 0
+
+
+@pytest.mark.parametrize('in_frame', [False, True])
+def test_coordinate_action_rejects_a_same_url_reload_with_identical_pixels(host, in_frame):
+    with host.session(name='visual-reload', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        page = s.page
+        page.route('https://app.test/target', lambda route: route.fulfill(
+            content_type='text/html', body='<button onclick="this.dataset.clicked=1">Save</button>'))
+        if in_frame:
+            page.set_content('<iframe src="https://app.test/target"></iframe>')
+            page.frame_locator('iframe').get_by_role('button', name='Save').wait_for()
+            scope = page.frame(url='https://app.test/target')
+        else:
+            page.goto('https://app.test/target')
+            scope = page.main_frame
+        button = scope.get_by_role('button', name='Save')
+        button.wait_for()
+        box = button.bounding_box()
+        image, visual = s.engine.capture_vision(timeout=3)
+        scope.goto('https://app.test/target')
+        assert s.engine._vision_image(timeout=3) == image
+        with pytest.raises(E2EError, match='NODE_STALE'):
+            s.engine.perform(dict(op='click_at', x=int((box['x'] + box['width'] / 2) * visual['scale']),
+                                  y=int((box['y'] + box['height'] / 2) * visual['scale']),
+                                  screenshot=visual['id']), timeout=3)
+        assert button.get_attribute('data-clicked') is None
 
 
 def test_on_demand_screenshot_supports_coordinate_controls_in_iframe(host, tmp_path):
@@ -419,20 +680,25 @@ def test_on_demand_screenshot_supports_coordinate_controls_in_iframe(host, tmp_p
             frame.locator('input').evaluate('''el => el.onkeydown = e => {
                 if (e.key === 'Enter') document.querySelector('output').value = el.value;
             }''')
-            result = s.agent.act('Replace the field, press Enter and select South', vision='on_demand')
+            result = s.agent.act('Replace the field, press Enter and select South', {'value': 'new'}, vision='on_demand')
             assert result.actions == 3 and result.model_calls == (0 if replay else 5)
             s.expect(frame.locator('output')).to_have_text('new')
             s.expect(frame.locator('select')).to_have_value('South')
 
 
 
-def test_on_demand_screenshot_refuses_registered_secret(host):
-    model = FunctionExecutor(lambda request, **_: {'action': {'op': 'screenshot'}})
-    with host.session(name='private', app_identity='app', executor=model, cache=CacheConfig(mode='off'),
-                      agent=AgentConfig(vision='on_demand')) as s:
-        with pytest.raises(E2EError, match='POLICY_DENIED'):
-            s.agent.act('Request a screenshot', {'password': Secret('password', 'not-for-the-model')})
-        assert s.steps[-1].actions == 0
+def test_on_demand_screenshot_masks_secure_fields_with_registered_secret(host):
+    def decide(request, **_):
+        if "screenshot" not in request:
+            return {"action": {"op": "screenshot"}}
+        assert request["visual"]["id"]
+        return {"done": True}
+
+    with host.session(name='private', app_identity='app', executor=FunctionExecutor(decide),
+                      cache=CacheConfig(mode='off'), agent=AgentConfig(vision='on_demand')) as s:
+        s.page.set_content('<input type="password" value="not-for-the-model">')
+        result = s.agent.act('Request a screenshot', {'password': Secret('password', 'not-for-the-model')})
+        assert result.actions == 0 and result.model_calls == 2
 
 
 def test_exploring_assertion_combines_viewports_and_refuses_mutation(host):
@@ -470,6 +736,32 @@ def test_agent_observes_delayed_action_effect_before_next_decision(host):
             <p role="status"></p>''')
         s.agent.act('Save and confirm')
         assert s.steps[-1].model_calls == 2
+
+
+def test_replay_waits_before_clicking_an_already_visible_target(host, tmp_path):
+    markup = '''
+        <button onclick="setTimeout(() => document.querySelector('p').textContent='Ready', 650)">Prepare</button>
+        <button onclick="document.querySelector('output').textContent =
+          document.querySelector('p').textContent === 'Ready' ? 'Submitted' : 'Too early'">Submit</button>
+        <p role="status">Pending</p><output></output>
+    '''
+
+    def decide(request, *, timeout):
+        view, history = request['observation'], request['history']
+        if not history:
+            return {'action': dict(op='click', target=ref(view, 'Prepare'))}
+        if len(history) == 1:
+            assert 'Ready' in view['tree']
+            return {'action': dict(op='click', target=ref(view, 'Submit'))}
+        return {'done': True}
+
+    for strict in (False, True):
+        with host.session(name='delayed-submit', app_identity='app', executor=FunctionExecutor(decide),
+                          cache=CacheConfig(directory=tmp_path, strict=strict)) as session:
+            session.page.set_content(markup)
+            result = session.agent.act('Prepare and submit')
+            session.expect(session.page.locator('output')).to_have_text('Submitted')
+            assert result.model_calls == (0 if strict else 3)
 
 
 def test_act_remembers_confirm_target_after_picker_closes(host):
@@ -543,6 +835,136 @@ def test_reference_inside_iframe_and_coordinate_requires_current_vision(host):
         s.executor=FunctionExecutor(lambda request,**kw: {'action':dict(op='click_at',x=1,y=1,screenshot=visual['id'])})
         with pytest.raises(E2EError,match='POLICY_DENIED'):
             s.agent.act('Coordinates without vision')
+
+
+@pytest.mark.parametrize('attributes', ['', 'sandbox'])
+def test_observation_and_screenshot_keep_working_with_a_held_frame(host, attributes):
+    with host.session(name='held-frame', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        page = s.page
+        origin = 'https://app.example'
+        page.route(f'{origin}/', lambda route: route.fulfill(content_type='text/html', body='<h1>Ready</h1>'))
+        page.route('**/held', lambda route: None)
+        page.goto(origin)
+        with page.expect_request('**/held'):
+            page.evaluate("""attributes => document.body.insertAdjacentHTML('beforeend',
+                          `<iframe ${attributes} src="/held"></iframe>`)""", attributes)
+        assert page.frames[1].url == ''
+        if not attributes:
+            page.locator('iframe').evaluate("""el => {
+                el.contentDocument.body.innerHTML = '<button>Initial frame</button> <input type="password" value="private">';
+            }""")
+        view = s.observe(timeout=1)
+        assert 'Ready' in view['tree']
+        assert not view['truncated']
+        assert any('Initial frame' in frame['tree'] for frame in view['frames']) == (not attributes)
+        image = s.engine.screenshot(timeout=1)
+        assert image.startswith(b'\x89PNG')
+        if not attributes:
+            box = page.frame_locator('iframe').locator('input').bounding_box()
+            assert screenshot_pixel(image, int(box['x'] + 5), int(box['y'] + 5)) == bytes(3)
+
+
+def screenshot_pixel(image, x, y):
+    (width, height, _, color, *_), compressed = _header(image)
+    channels = {2: 3, 6: 4}[color]
+    pixels = _unfilter(zlib.decompress(compressed), width, height, channels)
+    offset = (y * width + x) * channels
+    return pixels[offset:offset + 3]
+
+
+def test_screenshot_rebuilds_masks_when_frame_commits_during_capture(host, monkeypatch):
+    with host.session(name='screenshot-navigation', app_identity='app') as s:
+        page = s.page
+        page.route('**/held', lambda route: None)
+        page.route('**/private', lambda route: route.fulfill(content_type='text/html', body=(
+            '<input type="password" value="private" style="background:white">')))
+        with page.expect_request('**/held'):
+            page.evaluate("""() => {
+                const frame = document.createElement('iframe');
+                frame.setAttribute('sandbox', '');
+                frame.src = 'https://app.example/held';
+                document.body.append(frame);
+            }""")
+        assert page.frames[1].url == ''
+        capture = page.screenshot
+        mask_counts = []
+
+        def capture_during_navigation(**options):
+            mask_counts.append(len(options['mask']))
+            if len(mask_counts) == 1:
+                page.locator('iframe').evaluate("el => el.src = 'https://app.example/private'")
+                page.frame_locator('iframe').locator('input').wait_for()
+            return capture(**options)
+
+        monkeypatch.setattr(page, 'screenshot', capture_during_navigation)
+        image = s.engine.screenshot(timeout=2)
+        box = page.frame_locator('iframe').locator('input').bounding_box()
+        assert mask_counts == [1, 2]
+        assert screenshot_pixel(image, int(box['x'] + 5), int(box['y'] + 5)) == bytes(3)
+
+
+@pytest.mark.parametrize("late_event", [True, False])
+def test_screenshot_retries_only_a_confirmed_document_race(host, monkeypatch, late_event):
+    from playwright.sync_api import Error as PlaywrightError
+
+    with host.session(name="capture race", app_identity="app") as session:
+        page = session.page
+        page.set_content('<input type="password" value="private">')
+        capture = page.screenshot
+        attempts = []
+
+        def capture_once(**options):
+            attempts.append(options["mask"])
+            if len(attempts) == 1:
+                if late_event:
+                    page._loop.call_soon(page._impl_obj.emit, "framenavigated", page.main_frame._impl_obj)
+                raise PlaywrightError("Cannot take a screenshot while page is navigating and changing the content")
+            return capture(**options)
+
+        monkeypatch.setattr(page, "screenshot", capture_once)
+        if late_event:
+            image = session.engine.screenshot(timeout=2)
+            box = page.locator("input").bounding_box()
+            assert screenshot_pixel(image, int(box["x"] + 5), int(box["y"] + 5)) == bytes(3)
+            assert len(attempts) == 2
+        else:
+            with pytest.raises(PlaywrightError, match="changing the content"):
+                session.engine.screenshot(timeout=2)
+            assert len(attempts) == 1
+
+
+@pytest.mark.parametrize('in_frame', [False, True])
+def test_stale_ref_is_not_relocated_after_same_url_reload(host, in_frame):
+    requests = []
+
+    def decide(request, *, timeout):
+        requests.append(request)
+        if len(requests) == 1:
+            target = ref(request['observation'], 'Submit')
+            if in_frame:
+                s.page.frames[1].evaluate('location.reload()')
+                s.page.frame_locator('iframe').get_by_text('New document').wait_for()
+            else:
+                s.page.reload()
+            return {'action': dict(op='click', target=target)}
+        return {'done': True}
+
+    def serve(route):
+        current = 'Original document' if not requests else 'New document'
+        route.fulfill(content_type='text/html', body=(
+            f'<h1>{current}</h1><button onclick="document.querySelector(\'output\').textContent = \'Submitted\'">Submit</button>'
+            '<output>Idle</output>'))
+
+    with host.session(name='same-url-reload', app_identity='app', cache=CacheConfig(mode='off'),
+                      executor=FunctionExecutor(decide)) as s:
+        s.page.route('**/form', serve)
+        if in_frame:
+            s.page.route('**/shell', lambda route: route.fulfill(content_type='text/html', body='<iframe src="/form"></iframe>'))
+        s.page.goto('https://app.example/shell' if in_frame else 'https://app.example/form')
+        s.agent.act('Submit the form')
+        scope = s.page.frame_locator('iframe') if in_frame else s.page
+        assert scope.locator('output').inner_text() == 'Idle'
+        assert requests[1]['history'][0]['error']['code'] == 'NODE_STALE'
 
 
 def test_iframe_relocation_checks_frame_identity(host):
@@ -813,7 +1235,8 @@ def test_keyboard_follows_focus_into_a_shadow_combobox_inside_iframe(host, tmp_p
         with pytest.raises(E2EError, match='ACTION_FAILED'):
             session.engine.perform(dict(op='type', value='ignored'), timeout=2)
         session.expect(frame.get_by_label('Read only')).to_have_value('')
-    assert not list(tmp_path.glob('*.json'))
+    trace = json.loads(next(tmp_path.glob('*.json')).read_text())
+    assert any(action['op'] == 'press' for action in trace['actions'])
 
 
 def test_delayed_switch_state_is_polled_after_one_click(host):
@@ -1066,7 +1489,7 @@ def test_replay_generated_test_id_prefers_exact_and_requires_unique_shape(host, 
         session.expect(session.page.get_by_role('status')).to_have_text('Saved')
 
     for ids, expected in [([fresh], fresh), ([fresh, old], old),
-                          ([fresh, 'save-5678cafe'], None), (['archive-cafe5678'], None)]:
+                          ([fresh, 'save-5678cafe'], None), (['archive-cafe5678'], 'archive-cafe5678')]:
         with host.session(**options, cache=CacheConfig(directory=tmp_path, strict=True)) as session:
             session.page.set_content(markup(ids))
             if expected:
@@ -1092,7 +1515,8 @@ def test_replay_generated_test_id_prefers_exact_and_requires_unique_shape(host, 
 
 def test_replay_missing_second_target_hands_off_without_repeating_prefix(host, tmp_path):
     def markup(second):
-        return ('<button onclick="this.dataset.count=Number(this.dataset.count || 0)+1">Prepare</button>'
+        return ('<button onclick="this.dataset.count=Number(this.dataset.count || 0)+1;'
+                'alert(\'Prepared\')">Prepare</button>'
                 f'<button onclick="document.querySelector(\'output\').textContent=\'Saved\'">{second}</button>'
                 '<output></output>')
 
@@ -1107,16 +1531,18 @@ def test_replay_missing_second_target_hands_off_without_repeating_prefix(host, t
             assert history[0]['action']['target']['name'] == 'Prepare'
             assert history[1]['dispatched'] is False
             assert history[1]['action']['target']['name'] == 'Save'
+            assert view['dialogs'] == [{'type': 'alert', 'message': 'Prepared', 'action': 'dismiss'}]
             name = 'Apply'
         else:
             name = 'Save'
         return {'action': dict(op='click', target=ref(view, name))}
 
     options = dict(name='mid-replay', app_identity='app', executor=FunctionExecutor(decide))
-    for strict, label in [(False, 'Save'), (True, 'Apply'), (False, 'Apply'), (True, 'Save')]:
+    for strict, label, stale in [(False, 'Save', False), (True, 'Apply', True),
+                                 (False, 'Apply', False), (True, 'Apply', False)]:
         with host.session(**options, cache=CacheConfig(directory=tmp_path, mode='read-write', strict=strict)) as session:
             session.page.set_content(markup(label))
-            if strict and label == 'Apply':
+            if stale:
                 with pytest.raises(ReplayStale):
                     session.agent.act('Prepare and save', max_actions=2)
                 assert session.page.get_by_role('status').text_content() == ''
@@ -1125,10 +1551,43 @@ def test_replay_missing_second_target_hands_off_without_repeating_prefix(host, t
                 session.expect(session.page.get_by_role('status')).to_have_text('Saved')
                 if strict:
                     assert result.model_calls == 0
-                if label == 'Apply':
+                if label == 'Apply' and not strict:
                     assert result.cache['reason'] == 'target-not-found'
                     assert result.actions == 2 and result.model_calls == 2
             assert session.page.get_by_role('button', name='Prepare').get_attribute('data-count') == '1'
+
+
+def test_replay_checks_target_after_the_final_relocation_delay(host, tmp_path, monkeypatch):
+    import e2e_web.session as session_module
+
+    monkeypatch.setattr(session_module, 'RELOCATION_RETRY_DELAYS', (0.25,))
+    markup = '<button onclick="document.querySelector(\'output\').textContent=\'Saved\'">Save</button>'
+    executor = FunctionExecutor(lambda request, **_: {
+        'action': dict(op='click', target=ref(request['observation'], 'Save'))})
+    options = dict(name='last-retry', app_identity='app', executor=executor)
+    with host.session(**options, cache=CacheConfig(directory=tmp_path, mode='read-write')) as s:
+        s.page.set_content('<output>Idle</output>' + markup)
+        s.agent.act_once('Save the record')
+        s.expect(s.page.locator('output')).to_have_text('Saved')
+
+    with host.session(**options, cache=CacheConfig(directory=tmp_path, strict=True)) as s:
+        s.page.set_content('<output>Idle</output>')
+        attempts = []
+        original_target = s.engine.target
+
+        def resolve(target, **kwargs):
+            attempts.append(target)
+            try:
+                return original_target(target, **kwargs)
+            except E2EError as exc:
+                assert exc.code == 'LOCATOR_NOT_FOUND'
+                s.page.evaluate("html => { setTimeout(() => document.body.insertAdjacentHTML('beforeend', html), 60); }", markup)
+                raise
+
+        monkeypatch.setattr(s.engine, 'target', resolve)
+        result = s.agent.act_once('Save the record')
+        assert result.model_calls == 0 and len(attempts) == 2
+        s.expect(s.page.locator('output')).to_have_text('Saved')
 
 
 def test_semantic_timeout_falls_back_to_masked_pixels(host, monkeypatch):
@@ -1406,6 +1865,9 @@ def test_agent_selects_only_offered_options_with_original_index(host):
         node = next(n for n in view['nodes'] if n['role'] == 'combobox')
         assert [o['index'] for o in node['options']] == [0, 2]
         assert not node['options_truncated']
+        choices = [n for n in view['nodes'] if n['parent_id'] == node['id'] and n['role'] == 'option']
+        assert [(choice['name'], choice['selected']) for choice in choices] == [('Start', True), ('Next', False)]
+        assert view['tree'].count('option "Next"') == 1
         for choice in ('Next', {'index': 2}):
             s.engine.perform(dict(op='select', target=ref(view, 'Route'), value=choice), timeout=2)
             assert s.page.locator('select').input_value() == 'new'
@@ -1472,19 +1934,17 @@ def test_scrolling_a_wrapper_reaches_the_element_that_scrolls(host):
         target = dict(by='test_id', value='outer')
         s.engine.perform(dict(op='scroll', target=target, x=0, y=240), timeout=2)
         assert s.page.locator('#inner').evaluate('el => el.scrollTop') == 240
-        s.page.set_content('<div data-testid="flat" style="height:40px">no scroller</div>')
-        with pytest.raises(E2EError, match='ACTION_FAILED'):
-            s.engine.perform(dict(op='scroll', target=dict(by='test_id', value='flat'), x=0, y=240), timeout=2)
-        with pytest.raises(E2EError, match='ACTION_FAILED'):
-            s.engine.perform(dict(op='scroll', target=dict(by='test_id', value='flat'), direction='down'), timeout=2)
+        s.page.set_content('<canvas data-testid="map" onwheel="this.dataset.delta = event.deltaY"></canvas>')
+        s.engine.perform(dict(op='scroll', target=dict(by='test_id', value='map'), x=0, y=240), timeout=2)
+        assert s.page.locator("canvas").get_attribute("data-delta") == "240"
 
 
-def test_an_unchanged_check_is_an_action_failure_not_a_step_timeout(host):
+def test_an_unchanged_check_reports_that_its_click_may_have_committed(host):
     with host.session(name='stuck-check', app_identity='app', cache=CacheConfig(mode='off')) as s:
         s.page.set_content('<div role="checkbox" aria-checked="false" tabindex="0">Blocked</div>')
         with pytest.raises(E2EError) as error:
-            s.engine.perform(dict(op='check', target=dict(by='role', value='checkbox', name='Blocked')), timeout=8)
-        assert error.value.code == 'ACTION_FAILED'
+            s.engine.perform(dict(op='check', target=dict(by='role', value='checkbox', name='Blocked')), timeout=1)
+        assert error.value.code == 'ACTION_MAY_HAVE_COMMITTED'
 
 
 def test_a_failed_action_is_reported_to_the_model_instead_of_ending_the_step(host):
@@ -1636,6 +2096,79 @@ def test_a_name_assembled_around_a_control_uses_its_value(host):
         assert button['name'] == 'Flash 3 times'
 
 
+def test_accessible_text_equivalent_precedence_and_hidden_reference_rules(host):
+    with host.session(name='accname-precedence', app_identity='app') as s:
+        s.page.set_content('''<style>
+            #generated::before { content: url(data:image/png;base64,iVBORw0KGgo=) / "Generated "; }
+            #generated::after { content: " label"; }
+            #marker::marker { content: "Step "; }
+            </style>
+            <button data-testid="delete" id="delete" aria-label="Delete" aria-labelledby="delete file file"
+              aria-describedby="details" aria-description="Fallback help">Fallback</button>
+            <span id="file">Report <i hidden>omit</i>.pdf</span>
+            <div hidden><span id="details">Will remove <span hidden>the report</span></span></div>
+            <div role="button" data-testid="embedded">Repeat <input aria-label="Count" value="4"> times</div>
+            <div role="button" data-testid="amount">Volume <input type="range"> end</div>
+            <div role="button" data-testid="protected">Verify <input aria-label="OTP" autocomplete="one-time-code"
+                value="private-value"> now</div>
+            <div role="button" data-testid="nested-protected">Confirm <span role="textbox">note
+                <span autocomplete="one-time-code">private-nested</span></span> now</div>
+            <button data-testid="spacing"><span>Open </span><span>draft</span><br><span>now</span></button>
+            <button data-testid="reference" aria-labelledby="first">Fallback</button>
+            <span id="first" aria-labelledby="second">First</span><span id="second" aria-labelledby="first">Second</span>
+            <div role="button" data-testid="nested-self" style="min-height:1px"><span id="inspect" aria-label="Inspect"
+              aria-labelledby="inspect file"></span></div>
+            <button id="generated" data-testid="generated">text</button>
+            <ul><li id="marker" data-testid="marker">one</li></ul>
+            <fieldset data-testid="caption"><legend><img alt="Shipping"> address</legend><input></fieldset>
+            <button data-testid="title" aria-label="Open dialog" title="Keyboard shortcut">Text</button>
+            <svg data-testid="svg" width="20" height="20"><title>Icon</title><desc>Decorative shape</desc></svg>
+            <div role="button" data-testid="select">Choose <select><option>A</option><option>B</option></select> now</div>''')
+        s.page.locator('select').evaluate('el => el.selectedIndex = -1')
+        view = s.observe()
+        nodes = {n['test_id']: n for n in view['nodes']}
+        expected = {'delete':'Delete Report .pdf', 'embedded':'Repeat 4 times', 'amount':'Volume end',
+                    'protected':'Verify now', 'spacing':'Open draft now', 'reference':'First',
+                    'generated':'Generated text label', 'marker':'Step one', 'caption':'Shipping address',
+                    'title':'Open dialog', 'svg':'Icon', 'select':'Choose A now', 'nested-self':'Inspect Report .pdf',
+                    'nested-protected':'Confirm note now'}
+        assert {key: nodes[key]['name'] for key in expected} == expected
+        assert nodes['delete']['description'] == 'Will remove the report'
+        assert nodes['title']['description'] == 'Keyboard shortcut'
+        assert nodes['svg']['description'] == 'Decorative shape'
+        assert 'private-value' not in canonical(view)
+        assert 'private-nested' not in canonical(view)
+
+
+def test_accessible_text_uses_element_reflection_and_internals_defaults(host):
+    with host.session(name='accname-internals', app_identity='app') as s:
+        s.page.set_content('''<span id="label">Reflected name</span><span id="hint" hidden>Extra details</span>
+            <button data-testid="reflected" aria-label="Fallback">Other text</button>
+            <named-control data-testid="internals" style="display:inline-block;width:30px;height:20px"></named-control>
+            <script>
+              const button = document.querySelector('button');
+              button.ariaLabelledByElements = [document.querySelector('#label')];
+              button.ariaDescribedByElements = [document.querySelector('#hint')];
+              customElements.define('named-control', class extends HTMLElement {
+                constructor() {
+                  super();
+                  const internals = this.attachInternals();
+                  internals.role = 'button';
+                  internals.ariaLabel = 'Default name';
+                  internals.ariaDescription = 'Default help';
+                }
+              });
+            </script>''')
+        view = s.observe()
+        nodes = {n['test_id']: n for n in view['nodes']}
+        assert (nodes['reflected']['name'], nodes['reflected']['description']) == ('Reflected name', 'Extra details')
+        assert (nodes['internals']['role'], nodes['internals']['name'], nodes['internals']['description']) == (
+            'button', 'Default name', 'Default help')
+        button = s.page.get_by_test_id('internals')
+        button.evaluate("el => el.setAttribute('aria-label', 'Explicit name')")
+        assert next(n['name'] for n in s.observe()['nodes'] if n['test_id'] == 'internals') == 'Explicit name'
+
+
 def test_an_icon_font_glyph_name_falls_back_to_the_title(host):
     with host.session(name='glyph', app_identity='app', cache=CacheConfig(mode='off')) as s:
         s.page.set_content('<button title="Delete"><i>\uf090</i></button>'
@@ -1664,6 +2197,51 @@ def test_a_download_the_app_starts_is_reported(host):
             s.page.get_by_role('button').click()
         assert downloaded.value.suggested_filename == 'orders.csv'
         assert s.observe()['downloads'][0]['suggested_filename'] == 'orders.csv'
+
+
+def test_app_log_attributes_browser_failures_to_the_step_and_redacts_before_clipping(host, tmp_path):
+    from e2e_web import AssertionFailed
+
+    secret = Secret('diagnostic', 'long-sensitive-token')
+    with host.session(name='app-log', app_identity='app', secrets=(secret,), artifacts_dir=tmp_path) as s:
+        page = s.page
+        page.route('https://app.example/', lambda route: route.fulfill(content_type='text/html', body='<h1>App</h1>'))
+        page.route('**/error?*', lambda route: route.fulfill(status=503, body=''))
+        page.route('**/failed', lambda route: route.abort('failed'))
+        page.goto('https://app.example/')
+        page.evaluate("console.info('before this step')")
+
+        def check():
+            page.evaluate("value => console.warn('x'.repeat(500) + value)", secret.value)
+            page.evaluate("console.info('warning but this is info')")
+            with page.expect_event('pageerror'):
+                page.evaluate("() => { setTimeout(() => { throw new Error('uncaught application error'); }, 0); }")
+            page.evaluate("async () => { await fetch('/error?token=query-secret'); await fetch('/failed').catch(() => {}); }")
+            return False
+
+        with pytest.raises(AssertionFailed):
+            s.verify(check)
+        diagnostics = s.steps[-1].app_log
+        assert any(e['source'] == 'error' and 'uncaught application error' in e['text'] for e in diagnostics)
+        assert {'source': 'network', 'level': 'error', 'text': 'GET https://app.example/error 503 Service Unavailable'} in diagnostics
+        assert any(e['source'] == 'network' and '/failed' in e['text'] for e in diagnostics)
+        assert not any('before this step' in e['text'] for e in diagnostics)
+        assert any('before this step' in e['text'] for e in s.app_log)
+        assert not any('long-sensit' in e['text'] or 'query-secret' in e['text'] for e in s.app_log)
+    artifact = (tmp_path / 'steps.json').read_text()
+    assert 'uncaught application error' in artifact and 'long-sensit' not in artifact
+
+
+def test_borrowed_app_log_ignores_unrelated_pages_and_detaches_on_close(host):
+    with host.session(name='owner', app_identity='app') as owner:
+        page = owner.page
+        unrelated = page.context.new_page()
+        with Web.attach(page, name='borrowed', app_identity='app') as session:
+            unrelated.evaluate("console.error('unrelated page')")
+            page.evaluate("console.error('borrowed page')")
+            assert [e['text'] for e in session.app_log] == ['borrowed page']
+        page.evaluate("console.error('after close')")
+        assert [e['text'] for e in session.app_log] == ['borrowed page']
 
 
 def test_borrowed_dialog_policy_expires_on_close(host):
@@ -1695,12 +2273,50 @@ def test_custom_test_id_attribute_in_frame():
     with Web(test_id_attribute="data-qa") as host, host.session(name="custom-id", app_identity="app") as s:
         s.page.set_content('''<iframe srcdoc="<button data-testid='wrong' data-qa='save'
             onclick='this.textContent=1'>Save</button>"></iframe>''')
-        button = s.page.frame_locator("iframe").get_by_test_id("save")
+        frame = s.page.frame_locator('iframe')
+        test_id = 'save  "draft" \\ >>'
+        frame.get_by_role('button').evaluate("(el, testId) => el.setAttribute('data-qa', testId)", test_id)
+        button = frame.get_by_test_id(test_id)
         button.wait_for()
         node = next(n for n in s.observe()["nodes"] if n["name"] == "Save")
-        assert node["test_id"] == "save"
-        s.engine.perform({"op": "click", "target": {"by": "test_id", "value": "save", "frame": node["frame"]}}, timeout=2)
+        assert node['test_id'] == test_id
+        host._playwright.selectors.set_test_id_attribute('data-other')
+        s.engine.perform(dict(op='click', target=dict(by='test_id', value=node['test_id'], frame=node['frame'])), timeout=2)
         assert button.text_content() == "1"
+
+
+def test_observed_closed_shadow_iframe_supports_refs_and_replay_descriptors(host):
+    with host.session(name='closed-frame', app_identity='app') as s:
+        s.page.set_content('<div id="widget"></div>')
+        s.page.evaluate('''() => {
+            const root = document.querySelector('#widget').attachShadow({mode:'closed'});
+            const frame = document.createElement('iframe');
+            frame.id = 'editor';
+            frame.srcdoc = `<button onclick="window.clicks = (window.clicks || 0) + 1">Apply</button>`;
+            root.append(frame);
+        }''')
+        frame = s.page.frames[1]
+        frame.get_by_role('button').wait_for()
+        observed = s.observe()
+        button = next(node for node in observed['nodes'] if node['name'] == 'Apply')
+        boundary = next(node for node in observed['nodes'] if node['role'] == 'iframe')
+        assert button['parent_id'] == boundary['id']
+        assert observed['frames'][0]['frame'] == button['frame']
+        action = dict(op='click', target=ref(observed, 'Apply'))
+        recorded = s.engine.record_action(action)
+        s.engine.perform(action, timeout=2)
+        s.engine.perform(recorded, timeout=2)
+        s.engine.perform(dict(op='click', target=dict(by='role', value='button', name='Apply',
+                                                       frame=button['frame'])), timeout=2)
+        assert frame.evaluate('window.clicks') == 3
+        owner = frame.frame_element()
+        try:
+            owner.evaluate("el => el.id = 'replacement'")
+        finally:
+            owner.dispose()
+        with pytest.raises(E2EError, match='NODE_STALE'):
+            s.engine.perform(recorded, timeout=2)
+        assert frame.evaluate('window.clicks') == 3
 
 
 def test_dialog_only_click_reaches_next_decision(host):
@@ -1778,6 +2394,34 @@ def test_a_rerendered_control_is_relocated_without_another_model_turn(host):
         assert calls[1]["history"][0]["action"]["op"] == "click"
 
 
+@pytest.mark.parametrize('recycled', [False, True])
+def test_live_ref_relocation_keeps_the_original_row_identity(host, recycled):
+    def decide(request, *, timeout):
+        return {'action': dict(op='click', target=ref(request['observation'], 'Edit'))}
+
+    def replace_row(event):
+        session.page.locator('tr[data-testid="virtual-row"]').evaluate('''(row, recycled) => {
+            const replacement = row.cloneNode(true);
+            if (recycled) replacement.cells[0].textContent = 'Ada';
+            row.replaceWith(replacement);
+        }''', recycled)
+
+    with host.session(name='live-row-context', app_identity='app', executor=FunctionExecutor(decide),
+                      agent=AgentConfig(on_before_action=replace_row), cache=CacheConfig(mode='off')) as session:
+        session.page.set_content('''
+            <table><tr data-testid="virtual-row"><td>Lin</td><td><button onclick="
+                document.querySelector('output').textContent=this.closest('tr').cells[0].textContent
+            ">Edit</button></td></tr></table><output></output>
+        ''')
+        if recycled:
+            with pytest.raises(E2EError, match='NODE_STALE'):
+                session.agent.act_once('Edit Lin')
+            assert session.page.get_by_role('status').text_content() == ''
+        else:
+            assert session.agent.act_once('Edit Lin').model_calls == 1
+            session.expect(session.page.get_by_role('status')).to_have_text('Lin')
+
+
 def test_third_party_frames_stay_boundaries_in_observation(host):
     def handle(route):
         url = route.request.url
@@ -1800,6 +2444,11 @@ def test_third_party_frames_stay_boundaries_in_observation(host):
         assert "Buy now" not in tree
         assert len(view["frames"]) == 1
         assert not view["truncated"]
+        recorded = s.engine.record_action(dict(op='click', target=ref(view, 'Panel action')))
+        s.page.frames[-1].goto('http://third.example/other-panel')
+        assert s.page.frames[-1].get_by_role('button').text_content() == 'Panel action'
+        with pytest.raises(E2EError, match='NODE_STALE'):
+            s.engine.perform(recorded, timeout=2)
 
 
 def test_th_scope_and_neighbouring_data_choose_the_header_axis(host):
@@ -1911,6 +2560,180 @@ def test_owned_selection_labels_and_descriptions_reach_agent_refs(host):
         assert s.page.locator("button").evaluate("el => el === document.activeElement")
 
 
+def test_aria_owned_controls_are_projected_and_relocated_under_their_logical_row(host):
+    with host.session(name="aria-ownership", app_identity="app") as s:
+        s.page.set_content("""
+            <div role="row" id="first" aria-label="Personal" aria-owns="personal missing">Personal</div>
+            <div role="row" id="second" aria-label="Work" aria-owns="work">Work</div>
+            <div id="personal" data-testid="personal-actions">
+                <button onclick="this.dataset.clicked='yes'">Remove</button>
+            </div>
+            <div id="work" data-testid="work-actions" aria-owns="second">
+                <button onclick="this.dataset.clicked='yes'">Remove</button>
+            </div>""")
+        view = s.observe()
+        rows = {n["name"]: n for n in view["nodes"] if n["role"] == "row"}
+        wrapper = next(n for n in view["nodes"] if n["test_id"] == "work-actions")
+        assert wrapper["parent_id"] == rows["Work"]["id"]
+        button = next(n for n in view["nodes"] if n["role"] == "button" and n["parent_id"] == wrapper["id"])
+        action = dict(op="click", target=dict(by="ref", value=button["id"], observation=view["id"]))
+        recorded = s.engine.record_action(action)
+        assert recorded["target"]["within"] == {"role": "row", "name": "Work"}
+        s.engine.perform(action, timeout=2)
+        assert s.page.locator("#work button").get_attribute("data-clicked") == "yes"
+        s.page.locator("#second").evaluate("el => el.removeAttribute('aria-owns')")
+        with pytest.raises(E2EError, match="NODE_STALE"):
+            s.engine.perform(action, timeout=2)
+        s.page.locator("#second").evaluate("el => el.setAttribute('aria-owns', 'work')")
+        s.engine.perform(dict(op="click", target=dict(by="semantic", value="button", name="Remove",
+                                                      within=dict(role="row", name="Personal"))), timeout=2)
+        assert s.page.locator("#personal button").get_attribute("data-clicked") == "yes"
+
+
+def test_owned_row_reads_external_cells_and_replay_keeps_row_identity(host):
+    with host.session(name='owned-row', app_identity='app') as s:
+        s.page.set_content('''
+            <div role="row" id="row" aria-owns="customer extras hidden-label"></div>
+            <div role="gridcell" id="customer">Lin</div>
+            <div id="extras"><button data-testid="edit" onclick="this.dataset.used=1">Edit</button></div>
+            <div hidden id="hidden-label">Internal</div>''')
+        view = s.observe()
+        row = next(node for node in view['nodes'] if node['role'] == 'row')
+        button = next(node for node in view['nodes'] if node['test_id'] == 'edit')
+        assert row['name'] == 'Lin Edit'
+        assert button['parent_id'] == row['id']
+        recorded = s.engine.record_action(dict(op='click', target=ref(view, 'Edit')))
+        s.page.locator('#customer').evaluate("el => el.textContent = 'Ada'")
+        with pytest.raises(E2EError, match='NODE_STALE'):
+            s.engine.perform(dict(op='click', target=ref(view, 'Edit')), timeout=2)
+        with pytest.raises(E2EError, match='LOCATOR_NOT_FOUND'):
+            s.engine.perform(recorded, timeout=2)
+        assert s.page.get_by_test_id('edit').get_attribute('data-used') is None
+
+
+def test_reflected_aria_ownership_and_popup_control_map_to_observed_nodes(host):
+    with host.session(name='reflected-widget', app_identity='app') as s:
+        s.page.set_content('''
+            <x-row id="row">Work</x-row>
+            <button id="trigger">Actions</button>
+            <ul role="listbox" aria-label="Actions"><li role="option">Edit</li></ul>
+            <ul role="listbox" aria-label="Other"><li role="option">Edit</li></ul>
+            <script>
+              customElements.define('x-row', class extends HTMLElement {
+                constructor() { super(); this.internals = this.attachInternals(); this.internals.role = 'row'; }
+              });
+              const trigger = document.querySelector('button');
+              trigger.ariaControlsElements = [document.querySelector('ul')];
+              document.querySelector('x-row').internals.ariaOwnsElements = [trigger];
+            </script>''')
+        view = s.observe()
+        row = next(node for node in view['nodes'] if node['role'] == 'row')
+        trigger = next(node for node in view['nodes'] if node['role'] == 'button')
+        popup = next(node for node in view['nodes'] if node['role'] == 'listbox' and node['name'] == 'Actions')
+        assert trigger['parent_id'] == row['id']
+        assert trigger['controls'] == [popup['id']]
+        action = dict(op='click', target=ref(view, 'Actions'))
+        assert s.engine.record_action(action)['target']['within']['role'] == 'row'
+        s.page.locator('x-row').evaluate('el => el.internals.ariaOwnsElements = []')
+        with pytest.raises(E2EError, match='NODE_STALE'):
+            s.engine.perform(action, timeout=2)
+
+
+def test_semantic_line_reads_closed_slots_and_keeps_actionable_inline_nodes(host):
+    with host.session(name='inline-shadow', app_identity='app') as s:
+        s.page.set_content('''<p>Read <span id="widget"><b>the guide</b></span> before
+            <a href="#start">starting</a><em hidden>Hidden</em>.</p>
+            <canvas style="width:100px;height:40px"><button>Fallback button</button></canvas>
+            <next-route-announcer><div role="alert">Route announcement</div></next-route-announcer>''')
+        s.page.evaluate("document.querySelector('#widget').attachShadow({mode:'closed'}).innerHTML = '<slot></slot>'")
+        view = s.observe()
+        paragraph = next(node for node in view['nodes'] if node['role'] == 'paragraph')
+        assert paragraph['text'] == 'Read the guide before starting.'
+        assert not any(node['role'] == 'strong' or node['text'] == 'the guide' for node in view['nodes'])
+        assert 'Fallback button' not in view['tree'] and 'Route announcement' not in view['tree']
+        s.engine.perform(dict(op='click', target=ref(view, 'starting')), timeout=2)
+        assert s.page.evaluate('location.hash') == '#start'
+
+
+def test_exact_role_target_can_use_an_observed_name_in_a_closed_shadow_root(host):
+    with host.session(name='observed-role', app_identity='app') as s:
+        s.page.set_content('<div id="widget"></div>')
+        s.page.evaluate('''() => {
+            const root = document.querySelector('#widget').attachShadow({mode:'closed'});
+            root.innerHTML = `<button onclick="window.opened = true">\uE001 Open</button>`;
+        }''')
+        assert any(node['role'] == 'button' and node['name'] == 'Open' for node in s.observe()['nodes'])
+        s.engine.perform(dict(op='click', target=dict(by='role', value='button', name='Open')), timeout=2)
+        assert s.page.evaluate('window.opened')
+        s.page.locator('#widget').evaluate('''el => {
+            const sibling = el.cloneNode();
+            sibling.attachShadow({mode:'closed'}).innerHTML = '<button>Open</button>';
+            el.after(sibling);
+        }''')
+        with pytest.raises(E2EError, match='LOCATOR_AMBIGUOUS'):
+            s.engine.perform(dict(op='click', target=dict(by='role', value='button', name='Open')), timeout=2)
+
+
+def test_boxless_checkbox_uses_its_label_after_overlay_clears(host):
+    with host.session(name='covered-checkbox', app_identity='app') as s:
+        s.page.set_content('''<style>
+            label { display:inline-block; width:200px; height:36px }
+            input { position:absolute; width:0; height:0; margin:0 }
+            #overlay { position:fixed; inset:0; background:white; z-index:2 }
+            </style><input type="checkbox" id="choice"><label for="choice"><a href="#terms">Terms</a> opt in</label>
+            <div id="overlay"></div>''')
+        view = s.observe()
+        s.page.evaluate("setTimeout(() => document.querySelector('#overlay').remove(), 250)")
+        s.engine.perform(dict(op='check', target=ref(view, 'Terms opt in')), timeout=2)
+        assert s.page.locator('#choice').is_checked()
+        assert s.page.evaluate('location.hash') == ''
+
+
+def test_select_matches_observed_labels_with_normalized_whitespace(host):
+    with host.session(name='option-label', app_identity='app') as s:
+        s.page.set_content('''<select aria-label="Office"><option>Choose</option>
+          <optgroup label="North   Region"><option value="north" label="Main   Office"></option></optgroup>
+          <optgroup label="South Region"><option value="south">Main Office</option></optgroup></select>''')
+        view = s.observe()
+        choice = next(node for node in view['nodes'] if node['name'] == 'Office')['options'][1]
+        assert choice['name'] == 'Main Office' and choice['group'] == 'North Region'
+        action = dict(op='select', target=ref(view, 'Office'))
+        with pytest.raises(E2EError, match='LOCATOR_AMBIGUOUS'):
+            s.engine.perform(dict(action, value=choice['name']), timeout=2)
+        s.engine.perform(dict(action, value=dict(label=choice['name'], group=choice['group'])), timeout=2)
+        assert s.page.locator('select').input_value() == 'north'
+
+
+def test_ref_drag_scrolls_just_enough_to_drop_at_both_endpoints(host):
+    with host.session(name='drag-drop', app_identity='app', context_options={'viewport': {'width': 600, 'height': 400}}) as s:
+        s.page.set_content('''<body style="height:1200px">
+            <div draggable="true" aria-label="Card" style="position:absolute;top:200px;width:80px;height:40px"
+              ondragstart="event.dataTransfer.setData('text/plain', 'card')">Card</div>
+            <div aria-label="Destination" style="position:absolute;top:470px;left:180px;width:100px;height:40px"
+              ondragover="event.preventDefault()"
+              ondrop="event.preventDefault();window.dropped=event.dataTransfer.getData('text/plain')">Drop</div>''')
+        view = s.observe()
+        s.engine.perform(dict(op='drag', target=ref(view, 'Card'), to=ref(view, 'Destination')), timeout=3)
+        assert s.page.evaluate('window.dropped') == 'card'
+
+
+def test_scroll_actions_follow_slotted_controls_into_a_closed_shadow_scroller(host):
+    with host.session(name='slotted-scroll', app_identity='app') as s:
+        s.page.set_content('''<div id="widget"><button>First</button><div style="height:500px"></div>
+            <button>Last</button></div>''')
+        s.page.evaluate('''() => {
+            const root = document.querySelector('#widget').attachShadow({mode:'closed'});
+            root.innerHTML = '<div aria-label="Scroller" style="height:100px;overflow:auto"><slot></slot></div>';
+        }''')
+        view = s.observe()
+        s.engine.perform(dict(op='scroll', direction='down', target=ref(view, 'First')), timeout=2)
+        container = ref(view, 'Scroller')
+        assert s.engine.target(container).evaluate('el => el.scrollTop') > 0
+        s.engine.perform(dict(op='scroll_find', target=dict(by='semantic', value='button', name='Last'),
+                              direction='down', steps=2, container=container), timeout=2)
+        assert s.engine.target(container).evaluate('el => el.scrollTop') > 400
+
+
 def test_pure_canvas_change_replays_without_a_semantic_delta(host, tmp_path):
     def decide(request, *, timeout):
         if request["history"]:
@@ -1920,8 +2743,9 @@ def test_pure_canvas_change_replays_without_a_semantic_delta(host, tmp_path):
     for replay in (False, True):
         with host.session(name="paint", app_identity="app", executor=FunctionExecutor(decide),
                           cache=CacheConfig(directory=tmp_path, strict=replay)) as s:
-            s.page.set_content("""<canvas width="180" height="100" onclick="
-                this.getContext('2d').fillRect(0,0,180,100)"></canvas>""")
+            delay = 550 if replay else 0
+            s.page.set_content(f"""<canvas width="180" height="100" onclick="
+                setTimeout(() => this.getContext('2d').fillRect(0,0,180,100), {delay})"></canvas>""")
             result = s.agent.act("Paint canvas", vision=True)
             assert result.model_calls == (0 if replay else 2)
             s.verify(lambda: s.page.locator("canvas").evaluate(
@@ -2010,3 +2834,1322 @@ def test_relative_navigation_replays_the_recorded_destination(host, tmp_path):
             result = s.agent.act_once("Open next", timeout=4)
             s.verify(lambda: s.page.url == "https://app.example/first/next")
             assert result.model_calls == (0 if strict else 1)
+
+
+@pytest.mark.parametrize("same_url", [False, True])
+def test_replay_stops_if_page_changes_after_target_resolution(host, tmp_path, same_url):
+    def decide(request, *, timeout):
+        return {"action": dict(op="click", target=ref(request["observation"], "Save"))}
+
+    def switch_route(event):
+        if event["source"] == "replay":
+            if same_url:
+                session.page.reload()
+            else:
+                session.page.evaluate("history.pushState({}, '', '/other-form')")
+
+    for strict in (False, True):
+        with host.session(name="replay-page-changed", app_identity="app", executor=FunctionExecutor(decide),
+                          agent=AgentConfig(on_before_action=switch_route),
+                          cache=CacheConfig(directory=tmp_path, strict=strict)) as session:
+            session.page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+                <button onclick="document.querySelector('output').textContent='Saved'">Save</button>
+                <output></output>"""))
+            session.page.goto("https://app.example/form")
+            if strict:
+                with pytest.raises(ReplayStale, match="page changed while preparing"):
+                    session.agent.act_once("Save the form")
+                assert session.page.locator("output").text_content() == ""
+                assert session.steps[-1].actions == 0
+            else:
+                session.agent.act_once("Save the form")
+                session.expect(session.page.locator("output")).to_have_text("Saved")
+
+
+def test_observation_retries_if_the_document_reloads_during_capture(host, monkeypatch):
+    from e2e_web import semantics
+
+    scan = semantics.scan
+    documents = []
+    with host.session(name='observe-reload', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.route('**/*', lambda route: route.fulfill(content_type='text/html', body='<button>Save</button>'))
+        s.page.goto('https://app.example/form')
+
+        def reload_once(*args, **kwargs):
+            result = scan(*args, **kwargs)
+            documents.append(result['document'])
+            if len(documents) == 1:
+                s.page.reload()
+            return result
+
+        monkeypatch.setattr(semantics, 'scan', reload_once)
+        assert 'Save' in s.observe()['tree']
+        assert len(set(documents)) == 2
+
+
+def test_portable_replay_target_cannot_wait_into_a_reloaded_document(host, tmp_path, monkeypatch):
+    def decide(request, *, timeout):
+        return {'action': dict(op='click', target=dict(by='css', value='#save'))}
+
+    form = """<button id="save" onclick="document.querySelector('output').textContent = 'Saved'">Save</button>
+              <output></output>"""
+    options = dict(name='portable-reload', app_identity='app', executor=FunctionExecutor(decide))
+    for strict in (False, True):
+        with host.session(**options, cache=CacheConfig(directory=tmp_path, strict=strict)) as s:
+            body = '<output></output>' if strict else form
+            s.page.route('**/*', lambda request: request.fulfill(content_type='text/html', body=body))
+            s.page.goto('https://app.example/form')
+            if not strict:
+                s.agent.act_once('Save the form')
+                s.expect(s.page.locator('output')).to_have_text('Saved')
+                continue
+            body = form
+            pin = s.engine._pin_replay_target
+
+            def reload_while_waiting(target, *, timeout):
+                s.page.evaluate('setTimeout(() => location.reload(), 100)')
+                return pin(target, timeout=timeout)
+
+            monkeypatch.setattr(s.engine, '_pin_replay_target', reload_while_waiting)
+            with pytest.raises(ReplayStale, match='page changed while preparing'):
+                s.agent.act_once('Save the form', timeout=5)
+            assert s.page.locator('output').text_content() == ''
+            assert s.steps[-1].actions == 0
+
+
+def test_agent_focus_and_blur_in_a_closed_shadow_root(host):
+    def decide(request, *, timeout):
+        view = request['observation']
+        field = next(node for node in view['nodes'] if node['name'] == 'Email')
+        if any(node['name'] == 'Validated' for node in view['nodes']):
+            return {'done': True}
+        return {'action': dict(op='blur' if field['focused'] else 'focus', target=ref(view, 'Email'))}
+
+    with host.session(name='blur', app_identity='app', executor=FunctionExecutor(decide),
+                      cache=CacheConfig(mode='off')) as s:
+        s.page.set_content("""
+            <div id="form"><template shadowrootmode="closed">
+              <input aria-label="Email" onblur="this.nextElementSibling.textContent = 'Validated'">
+              <output></output>
+            </template></div>
+        """)
+        result = s.agent.act('Focus the email field, then leave it to trigger validation')
+        assert result.actions == 2
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_agent_uploads_to_the_file_input_associated_with_a_label(host, wrapped):
+    def decide(request, *, timeout):
+        return {'action': dict(op='upload', target=dict(by='test_id', value='upload-label'),
+                              value=['sample:notes.txt'])}
+
+    with host.session(name='upload-label', app_identity='app', executor=FunctionExecutor(decide),
+                      cache=CacheConfig(mode='off')) as s:
+        field = '<input id="file" type="file" hidden>'
+        label = '<label data-testid="upload-label" for="file">Attach file'
+        s.page.set_content(label + (field + '</label>' if wrapped else '</label>' + field))
+        s.agent.act_once('Attach the sample')
+        assert s.page.locator('#file').evaluate('el => el.files[0].name') == 'notes.txt'
+
+
+def test_agent_input_budget_compacts_the_full_browser_view_before_clipping(host, monkeypatch):
+    from e2e_web import DeepSeekExecutor
+
+    limit = 18000
+    model = DeepSeekExecutor(model='local', api_key='fake')
+    sent = []
+
+    def post(body, headers, timeout):
+        sent.append(json.loads(body)['messages'])
+        return json.dumps({'choices': [{'message': {'content': '{"done":true}'}}]}).encode()
+
+    monkeypatch.setattr(model, '_post', post)
+    with host.session(name='input-budget', app_identity='app', executor=model,
+                      agent=AgentConfig(max_input_tokens=limit), cache=CacheConfig(mode='off')) as s:
+        s.page.set_content(''.join(f'<button>Item {i}</button>' for i in range(60)))
+        assert len(canonical(s.observe()).encode()) > limit
+        assert s.agent.act('Read the items').model_calls == 1
+    messages, = sent
+    assert sum(len(message['content'].encode()) for message in messages) < limit
+    observation = json.loads(messages[-1]['content'])['observation']
+    assert not observation['truncated']
+    assert [node['name'] for node in observation['nodes'] if node['role'] == 'button'] == [
+        f'Item {i}' for i in range(60)
+    ]
+
+
+def test_deep_semantic_tree_keeps_checkbox_anchors_in_their_rows(host):
+    from e2e_web.cache import delta, matches_end, route
+
+    with host.session(name='deep-table', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        cell = '<div role="group">' * 10 + '<input type="checkbox" aria-label="Enable">' + '</div>' * 10
+        s.page.set_content(''.join(f'<div role="row" aria-label="{name}">{cell}</div>' for name in ('Ada', 'Lin')))
+        boxes = s.page.get_by_role('checkbox')
+        before = s.observe()
+        boxes.nth(0).check()
+        after = s.observe()
+        appeared, gone = delta(before, after)
+        boxes.nth(0).uncheck()
+        boxes.nth(1).check()
+        other = s.observe()
+        entry = dict(appeared=appeared, gone=gone, end=route(after['url']))
+        assert matches_end(entry, before, after)
+        assert not matches_end(entry, before, other)
+
+
+def test_agent_gets_uncertain_feedback_when_check_clicks_without_confirming_state(host):
+    def decide(request, *, timeout):
+        if request['history']:
+            failure = request['history'][-1]
+            assert failure['error']['code'] == 'ACTION_MAY_HAVE_COMMITTED'
+            assert failure['action']['op'] == 'check' and 'dispatched' not in failure
+            return {'done': True, 'summary': 'Application received one click'}
+        return {'action': dict(op='check', target=ref(request['observation'], 'Enable'))}
+
+    with host.session(name='uncertain-check', app_identity='app', executor=FunctionExecutor(decide),
+                      agent=AgentConfig(action_timeout=0.6), cache=CacheConfig(mode='off')) as s:
+        s.page.set_content("""<button role="switch" aria-checked="false"
+                           onclick="window.clicks = (window.clicks || 0) + 1">Enable</button>""")
+        assert s.agent.act('Check Enable and inspect the result').actions == 1
+        assert s.page.evaluate('window.clicks') == 1
+
+
+def test_agent_maps_and_operates_elementinternals_switch_states(host):
+    clicks = []
+
+    def decide(request, *, timeout):
+        view = request["observation"]
+        switch = next(node for node in view["nodes"] if node["role"] == "switch")
+        clicks.append(switch["checked"])
+        if switch["checked"]:
+            return {"done": True}
+        return {"action": dict(op="check", target=ref(view, "Notifications"))}
+
+    with host.session(name="custom-switch", app_identity="app", executor=FunctionExecutor(decide),
+                      cache=CacheConfig(mode="off")) as session:
+        session.page.set_content("""<notify-switch tabindex="0" style="display:block">Enable</notify-switch>
+            <script>customElements.define('notify-switch', class extends HTMLElement {
+                constructor() {
+                    super();
+                    const internals = this.attachInternals();
+                    internals.role = 'switch';
+                    internals.ariaLabel = 'Notifications';
+                    internals.ariaChecked = 'false';
+                    this.addEventListener('click', () => { internals.ariaChecked = 'true'; });
+                }
+            });</script>""")
+        result = session.agent.act("Enable notifications")
+        assert result.actions == 1
+        assert clicks == [False, True]
+        session.page.locator("notify-switch").evaluate("node => node.setAttribute('aria-checked', 'false')")
+        assert next(node for node in session.observe()["nodes"] if node["role"] == "switch")["checked"] is False
+
+
+def test_named_inputs_replay_by_placeholder_after_reordering(host, tmp_path):
+    def decide(request, *, timeout):
+        view = request["observation"]
+        node = next(node for node in view["nodes"] if node.get("placeholder") == "Work email")
+        assert node["name"] == "Email"
+        return {"action": dict(op="fill", target=dict(by="ref", value=node["id"], observation=view["id"]),
+                               value=request["params"]["email"])}
+
+    fields = ['<input aria-label="Email" placeholder="Work email">',
+              '<input aria-label="Email" placeholder="Personal email">']
+    for strict in (False, True):
+        with host.session(name="placeholder", app_identity="app", executor=FunctionExecutor(decide),
+                          cache=CacheConfig(directory=tmp_path, strict=strict)) as s:
+            s.page.set_content("".join(reversed(fields) if strict else fields))
+            result = s.agent.act_once("Fill the work email field", {"email": "test@example.com"})
+            assert result.model_calls == (0 if strict else 1)
+            s.expect(s.page.get_by_placeholder("Work email")).to_have_value("test@example.com")
+            s.expect(s.page.get_by_placeholder("Personal email")).to_have_value("")
+
+
+def test_named_replay_falls_back_from_a_missing_test_id_only_if_semantics_are_unique(host, tmp_path):
+    def decide(request, *, timeout):
+        return {"action": dict(op="click", target=ref(request["observation"], "Apply"))}
+
+    def button(test_id):
+        return f"""<button data-testid="{test_id}"
+            onclick="window.used=this.dataset.testid;document.querySelector('output').textContent='Applied'">Apply</button>"""
+
+    options = dict(name="test-id-fallback", app_identity="app", executor=FunctionExecutor(decide))
+    for ids, expected in ((["old-apply"], "old-apply"), (["new-apply"], "new-apply"),
+                          (["new-apply", "old-apply"], "old-apply"), (["new-apply", "other-apply"], None)):
+        strict = ids != ["old-apply"]
+        with host.session(**options, cache=CacheConfig(directory=tmp_path, strict=strict)) as s:
+            s.page.set_content("".join(map(button, ids)) + "<output></output>")
+            if expected is None:
+                with pytest.raises(ReplayStale, match="ambiguous"):
+                    s.agent.act_once("Apply the form")
+                assert s.page.locator("output").text_content() == ""
+                continue
+            result = s.agent.act_once("Apply the form")
+            assert result.model_calls == (0 if strict else 1)
+            s.expect(s.page.locator("output")).to_have_text("Applied")
+            assert s.page.evaluate("window.used") == expected
+
+def test_exact_placeholder_locator_reaches_editor_inside_closed_shadow(host):
+    model = FunctionExecutor(lambda request, **_: {"action": dict(op="fill", value="Draft",
+                             target=dict(by="placeholder", value="Compose reply"))})
+    with host.session(name="editor-hint", app_identity="app", executor=model, cache=CacheConfig(mode="off")) as s:
+        s.page.set_content("""<div id="host"></div><script>
+            const editor = document.createElement('div');
+            editor.contentEditable = 'true';
+            editor.setAttribute('aria-label', 'Comment');
+            editor.innerHTML = '<p data-placeholder="Compose reply"><br></p>';
+            document.querySelector('#host').attachShadow({mode:'closed'}).append(editor);
+            window.readDraft = () => editor.textContent;
+        </script>""")
+        s.agent.act_once("Write the draft")
+        assert s.page.evaluate("readDraft()") == "Draft"
+
+
+def test_replay_stops_if_target_iframe_reloads_in_before_action_hook(host, tmp_path):
+    def decide(request, *, timeout):
+        return {"action": dict(op="click", target=ref(request["observation"], "Save"))}
+
+    for strict in (False, True):
+        def reload_frame(event):
+            if event["source"] == "replay":
+                s.page.frame(url="https://app.example/form").goto("https://app.example/form")
+
+        with host.session(name="framed-replay", app_identity="app", executor=FunctionExecutor(decide),
+                          agent=AgentConfig(on_before_action=reload_frame),
+                          cache=CacheConfig(directory=tmp_path, strict=strict)) as s:
+            s.page.route("**/shell", lambda route: route.fulfill(content_type="text/html",
+                         body='<iframe src="/form"></iframe>'))
+            s.page.route("**/form", lambda route: route.fulfill(content_type="text/html", body="""
+                <button onclick="document.querySelector('output').textContent='Saved'">Save</button>
+                <output></output>"""))
+            s.page.goto("https://app.example/shell")
+            output = s.page.frame_locator("iframe").locator("output")
+            if strict:
+                with pytest.raises(ReplayStale, match="page changed while preparing"):
+                    s.agent.act_once("Save the form")
+                assert output.text_content() == ""
+                assert s.steps[-1].actions == 0
+            else:
+                s.agent.act_once("Save the form")
+                s.expect(output).to_have_text("Saved")
+
+
+def test_observation_retries_if_a_captured_iframe_reloads(host, monkeypatch):
+    from e2e_web import semantics
+
+    scan = semantics.scan
+    reloaded = []
+    with host.session(name="observe-frame-reload", app_identity="app", cache=CacheConfig(mode="off")) as s:
+        s.page.route("**/shell", lambda route: route.fulfill(content_type="text/html", body='<iframe src="/form"></iframe>'))
+        s.page.route("**/form", lambda route: route.fulfill(content_type="text/html",
+                     body="<button>Current</button>" if reloaded else "<button>Prior</button>"))
+        s.page.goto("https://app.example/shell")
+
+        def reload_once(frame, **options):
+            result = scan(frame, **options)
+            if frame.parent_frame and not reloaded:
+                reloaded.append(True)
+                frame.goto(frame.url)
+            return result
+
+        monkeypatch.setattr(semantics, "scan", reload_once)
+        names = {node["name"] for node in s.observe()["nodes"]}
+        assert "Current" in names and "Prior" not in names
+
+
+def test_ambiguous_replay_hands_off_without_dispatching_or_evicting(host, tmp_path):
+    def decide(request, *, timeout):
+        if not request["history"]:
+            return {"action": dict(op="click", target=ref(request["observation"], "Save"))}
+        return {"done": True}
+
+    saved = """<button onclick="document.querySelector('output').textContent='Saved'">Save</button>"""
+    for ambiguous in (False, True):
+        def executor(request, *, timeout):
+            if ambiguous:
+                assert request["history"][0]["dispatched"] is False
+                assert request["history"][0]["error"]["code"] == "LOCATOR_AMBIGUOUS"
+                return {"done": True}
+            return decide(request, timeout=timeout)
+
+        with host.session(name="ambiguous-replay", app_identity="app", executor=FunctionExecutor(executor),
+                          cache=CacheConfig(directory=tmp_path)) as s:
+            s.page.set_content(saved + ("<button>Save</button>" if ambiguous else "") + "<output></output>")
+            result = s.agent.act("Save the form")
+            if ambiguous:
+                assert result.cache["reason"] == "target-ambiguous"
+                assert result.actions == 0 and s.page.locator("output").text_content() == ""
+            else:
+                s.expect(s.page.locator("output")).to_have_text("Saved")
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_select_waits_for_a_delayed_grouped_option(host):
+    model = FunctionExecutor(lambda request, **_: {"action": dict(
+        op="select", target=ref(request["observation"], "Office"), value={"group": "South", "label": "Main"})})
+    with host.session(name="late-select", app_identity="app", executor=model, cache=CacheConfig(mode="off")) as s:
+        s.page.set_content("""<label>Office <select><option>Choose</option></select></label>""")
+        s.page.evaluate("""() => setTimeout(() => {
+            document.querySelector('select').insertAdjacentHTML('beforeend',
+                '<optgroup label="South"><option value="south">Main</option></optgroup>');
+        }, 400)""")
+        s.agent.act_once("Select South Main")
+        s.expect(s.page.get_by_label("Office")).to_have_value("south")
+
+
+def test_long_press_replays_a_custom_hold_duration(host, tmp_path):
+    def decide(request, *, timeout):
+        return {"action": dict(op="long_press", target=ref(request["observation"], "Hold"),
+                               duration_ms=750)}
+
+    for strict in (False, True):
+        with host.session(name="long-hold", app_identity="app", executor=FunctionExecutor(decide),
+                          cache=CacheConfig(directory=tmp_path, strict=strict)) as s:
+            s.page.set_content("""<button onmousedown="this.start = performance.now()"
+                onmouseup="if (performance.now() - this.start >= 650) {
+                    document.querySelector('output').textContent = 'Held';
+                }">Hold</button><output></output>""")
+            assert s.agent.act_once("Hold until the action triggers").model_calls == (0 if strict else 1)
+            s.expect(s.page.locator("output")).to_have_text("Held")
+
+
+def test_native_function_response_dispatches_an_alias_through_the_web_agent(host, monkeypatch):
+    from e2e_web import DeepSeekExecutor
+
+    executor = DeepSeekExecutor(model="local", api_key="fake", native_tools=True)
+    turns = []
+
+    def post(body, headers, timeout):
+        messages = json.loads(body)["messages"]
+        view = json.loads(messages[-1]["content"])["observation"]
+        turns.append(view)
+        if len(turns) == 1:
+            button = next(node for node in view["nodes"] if node.get("name") == "Save")
+            name = "web_action"
+            args = {"action": dict(op="click", target=dict(by="ref", value=button["id"], observation=view["id"]))}
+        else:
+            assert messages[-2]["tool_call_id"] == "call-1"
+            name, args = "complete_step", {"summary": "Saved"}
+        return json.dumps({"choices": [{"message": {"tool_calls": [
+            {"id": f"call-{len(turns)}", "type": "function",
+             "function": {"name": name, "arguments": json.dumps(args)}},
+        ]}}]}).encode()
+
+    monkeypatch.setattr(executor, "_post", post)
+    with host.session(name="native-action", app_identity="app", executor=executor, cache=CacheConfig(mode="off")) as s:
+        s.page.set_content("""<button onclick="document.querySelector('output').textContent='Saved'">Save</button>
+            <output></output>""")
+        result = s.agent.act("Save the form")
+        assert result.model_calls == 2 and result.actions == 1
+        s.expect(s.page.locator("output")).to_have_text("Saved")
+
+def test_input_budget_keeps_focused_control_and_its_group(host, monkeypatch):
+    from e2e_web import DeepSeekExecutor
+
+    model = DeepSeekExecutor(model="local", api_key="fake")
+    screens = []
+
+    def post(body, headers, timeout):
+        messages = json.loads(body)["messages"]
+        assert sum(len(message["content"].encode()) for message in messages) < 11000
+        screens.append(json.loads(messages[-1]["content"])["observation"])
+        return b'{"choices":[{"message":{"content":"{\\"done\\":true}"}}]}'
+
+    monkeypatch.setattr(model, "_post", post)
+    with host.session(name="focused-budget", app_identity="app", executor=model,
+                      agent=AgentConfig(max_input_tokens=11000), cache=CacheConfig(mode="off")) as s:
+        s.page.set_content("".join(f"<button>Item {index}</button>" for index in range(100)) +
+                           '<fieldset><legend>Work details</legend><label>Email<input autofocus></label></fieldset>')
+        s.agent.act("Read the active field")
+    screen, = screens
+    nodes = {node["id"]: node for node in screen["nodes"]}
+    focused = next(node for node in nodes.values() if node.get("focused"))
+    assert screen["truncated"] and focused["name"] == "Email"
+    ancestor_names = []
+    while "parent_id" in focused:
+        focused = nodes[focused["parent_id"]]
+        ancestor_names.append(focused.get("name"))
+    assert "Work details" in ancestor_names
+
+
+def test_named_fieldset_anchors_an_initially_unique_control_on_replay(host, tmp_path):
+    def decide(request, *, timeout):
+        assert not replay
+        return {'action': dict(op='check', target=ref(request['observation'], 'Include tax'))}
+
+    for replay in (False, True):
+        cache = CacheConfig(directory=tmp_path, mode='read-only' if replay else 'read-write', strict=replay)
+        with host.session(name='fieldset-scope', app_identity='app', cache=cache, executor=FunctionExecutor(decide)) as s:
+            def fieldset(name):
+                return f'<fieldset><legend>{name}</legend><label>Include tax <input type="checkbox"></label></fieldset>'
+
+            s.page.set_content((fieldset('Shipping') if replay else '') + fieldset('Billing'))
+            result = s.agent.act_once('Include tax for Billing')
+            s.expect(s.page.get_by_role('group', name='Billing').get_by_role('checkbox')).to_be_checked()
+            if replay:
+                assert result.model_calls == 0
+                s.expect(s.page.get_by_role('group', name='Shipping').get_by_role('checkbox')).not_to_be_checked()
+
+
+def test_native_popover_trigger_exposes_current_expansion_and_its_panel(host):
+    def decide(request, *, timeout):
+        view = request['observation']
+        trigger = next(node for node in view['nodes'] if node['name'] == 'More options')
+        if not request['history']:
+            assert trigger['expanded'] is False and 'controls' not in trigger
+            return {'action': dict(op='click', target=ref(view, 'More options'))}
+        panel = next(node for node in view['nodes'] if node['test_id'] == 'actions')
+        export = next(node for node in view['nodes'] if node['name'] == 'Export')
+        assert trigger['expanded'] is True and trigger['controls'] == [panel['id']]
+        assert export['parent_id'] == panel['id']
+        return {'done': True}
+
+    with host.session(name='popover', app_identity='app', executor=FunctionExecutor(decide),
+                      cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('''<button popovertarget="actions">More options</button>
+            <div id="actions" popover data-testid="actions"><button>Export</button></div>
+            <div role="unknown&nbsp;button" data-testid="invalid-role">Ordinary content</div>''')
+        invalid = next(node for node in s.observe()['nodes'] if node['test_id'] == 'invalid-role')
+        assert invalid['role'] == 'generic'
+        assert s.agent.act('Reveal more options').model_calls == 2
+
+
+@pytest.mark.parametrize('reload_during', ['decision', 'resolution'])
+def test_live_portable_locator_cannot_act_on_a_same_url_replacement(host, monkeypatch, reload_during):
+    def decide(request, *, timeout):
+        if reload_during == 'decision':
+            s.page.reload()
+        return {'action': dict(op='click', target=dict(by='css', value='#save'))}
+
+    with host.session(name='live-portable-reload', app_identity='app', executor=FunctionExecutor(decide),
+                      cache=CacheConfig(mode='off')) as s:
+        s.page.route('**/*', lambda route: route.fulfill(content_type='text/html', body='''
+            <button id="save" onclick="document.querySelector('output').textContent = 'Saved'">Save</button>
+            <output></output>'''))
+        s.page.goto('https://app.example/form')
+        if reload_during == 'resolution':
+            pin = s.engine._pin_replay_target
+
+            def reload_before_lookup(target, *, timeout):
+                s.page.reload()
+                return pin(target, timeout=timeout)
+
+            monkeypatch.setattr(s.engine, '_pin_replay_target', reload_before_lookup)
+        with pytest.raises(E2EError, match='NODE_STALE.*page changed'):
+            s.agent.act_once('Save the form')
+        assert s.page.locator('output').text_content() == ''
+
+
+def test_shadow_dom_modal_without_light_dialog_prunes_background(host):
+    with host.session(name='shadow-modal', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('''
+            <button>Background</button>
+            <div id="host"></div>
+            <script>
+              const root = document.getElementById('host').attachShadow({mode: 'closed'});
+              root.innerHTML = '<dialog><button>Inside modal</button></dialog>';
+              const dialog = root.querySelector('dialog');
+              dialog.showModal();
+              document.activeElement.blur();
+            </script>
+        ''')
+        names = [node['name'] for node in s.observe()['nodes']]
+        assert 'Inside modal' in names and 'Background' not in names
+
+
+def test_clickable_inline_element_with_nested_text_keeps_its_line_text(host):
+    with host.session(name='inline-action-text', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('''
+            <p>Read <span onclick="this.dataset.clicked='1'"><b>our terms</b></span> now</p>
+        ''')
+        view = s.observe()
+        clickable = [node for node in view['nodes'] if node['role'] == 'generic' and node.get('text') == 'our terms']
+        assert len(clickable) == 1
+
+
+def test_role_locator_tolerates_icon_font_pua_glyphs_and_detects_ambiguity(host):
+    with host.session(name='pua-glyph-role', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('''
+            <button onclick="document.querySelector('output').textContent='Icon'"><i>&#xf090;</i> Sign In</button>
+            <output></output>
+        ''')
+        s.engine.perform(dict(op='click', target=dict(by='role', value='button', name='Sign In')), timeout=3)
+        assert s.page.locator('output').text_content() == 'Icon'
+        s.page.set_content('''
+            <button>Sign In</button>
+            <button><i>&#xf090;</i> Sign In</button>
+        ''')
+        with pytest.raises(E2EError, match='LOCATOR_AMBIGUOUS'):
+            s.engine.perform(dict(op='click', target=dict(by='role', value='button', name='Sign In')), timeout=3)
+
+
+def test_fill_and_replace_type_support_focusable_custom_keyboard_widgets(host):
+    with host.session(name='keyboard-widget', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('''
+            <div role="textbox" aria-label="Custom editor" tabindex="0"
+                 style="width:200px;height:40px;border:1px solid #333"></div>
+            <script>
+              const box = document.querySelector('[role=textbox]');
+              box.dataset.value = '';
+              box.addEventListener('keydown', event => {
+                if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') box.dataset.all = '1';
+                else if (event.key === 'Delete' && box.dataset.all === '1') { box.dataset.value = ''; box.dataset.all = ''; }
+                else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey) {
+                  box.dataset.value += event.key;
+                  box.dataset.all = '';
+                }
+              });
+            </script>
+        ''')
+        view = s.observe()
+        receipt = s.engine.perform(dict(op='fill', target=ref(view, 'Custom editor'), value='hello'), timeout=4)
+        assert isinstance(receipt, str) and 'keyboard' in receipt.lower()
+        assert s.page.locator('[role=textbox]').get_attribute('data-value') == 'hello'
+        s.engine.perform(dict(op='type', value='world', replace=True), timeout=4)
+        assert s.page.locator('[role=textbox]').get_attribute('data-value') == 'world'
+
+
+def test_scroll_find_resolves_inner_scroller_from_wrapper_container(host):
+    with host.session(name='scroll-find-wrapper', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('''
+            <section aria-label="Results">
+              <div style="height:120px;overflow-y:auto">
+                <div style="height:600px"></div>
+                <button>Deep Row</button>
+              </div>
+            </section>
+        ''')
+        view = s.observe()
+        s.engine.perform(dict(op='scroll_find', container=ref(view, 'Results'),
+                              target=dict(by='role', value='button', name='Deep Row'),
+                              direction='down', steps=10), timeout=5)
+        assert s.page.get_by_role('button', name='Deep Row').is_visible()
+
+
+def test_screenshot_hides_caret_without_mutating_inline_style_and_freezes_animations(host):
+    with host.session(name='caret-and-anim', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('''
+            <style>
+              @keyframes pulse { from { background: rgb(255, 0, 0); } to { background: rgb(0, 0, 255); } }
+              #box { width: 80px; height: 80px; animation: pulse 40ms linear infinite; }
+            </style>
+            <input id="field" aria-label="Name" value="Ada">
+            <div id="box"></div>
+        ''')
+        s.page.locator('#field').focus()
+        s.page.evaluate('''() => {
+            window._mutations = 0;
+            new MutationObserver(() => { window._mutations += 1; })
+              .observe(document.getElementById('field'), {attributes: true, attributeFilter: ['style']});
+        }''')
+        first, _ = s.engine.capture_vision(timeout=4)
+        second = s.engine._vision_image(timeout=4)
+        assert first == second
+        assert s.page.evaluate('window._mutations') == 0
+
+
+def test_click_that_closes_its_own_popup_tab_succeeds(host):
+    with host.session(name='self-closing-tab', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('''
+            <button onclick="const w = window.open('about:blank'); w.document.write('<button onclick=window.close()>Close Me</button>')">Open</button>
+        ''')
+        view = s.observe()
+        s.engine.perform(dict(op='click', target=ref(view, 'Open')), timeout=4)
+        after_open = s.observe()
+        assert after_open['tab_count'] == 2
+        s.engine.perform(dict(op='switch_tab', tab=2), timeout=4)
+        popup_view = s.observe()
+        s.engine.perform(dict(op='click', target=ref(popup_view, 'Close Me')), timeout=4)
+        after_close = s.observe()
+        assert after_close['tab_count'] == 1 and after_close['active_tab'] == 1
+
+
+def test_anonymous_unscoped_twins_refuse_position_while_named_container_twins_keep_within(host):
+    with host.session(name='anon-twins', app_identity='app', cache=CacheConfig(mode='off')) as s:
+        s.page.set_content('<button><svg width="16" height="16"></svg></button><button><svg width="16" height="16"></svg></button>')
+        view = s.observe()
+        buttons = [node for node in view['nodes'] if node['role'] == 'button']
+        assert len(buttons) == 2
+        recorded = s.engine.record_action(dict(op='click', target=dict(by='ref', value=buttons[0]['id'], observation=view['id'])))
+        assert recorded is None
+
+        s.page.set_content('''
+            <section aria-label="Toolbar">
+              <button><svg width="16" height="16"></svg></button>
+              <button><svg width="16" height="16"></svg></button>
+            </section>
+        ''')
+        view = s.observe()
+        buttons = [node for node in view['nodes'] if node['role'] == 'button']
+        recorded = s.engine.record_action(dict(op='click', target=dict(by='ref', value=buttons[1]['id'], observation=view['id'])))
+        assert recorded is not None
+        assert recorded['target']['within'] == {'role': 'region', 'name': 'Toolbar'}
+        assert recorded['target']['position'] == {'index': 1, 'of': 2}
+
+
+def test_replay_retries_delayed_drag_destination_and_secret_target(host, tmp_path, monkeypatch):
+    import e2e_web.session as session_module
+
+    monkeypatch.setattr(session_module, 'RELOCATION_RETRY_DELAYS', (0.15,))
+    drag_markup = '''
+        <div id="card" draggable="true" aria-label="Card" style="width:80px;height:40px;background:#ccc">Card</div>
+        <div id="zone" aria-label="Drop Zone" style="width:120px;height:60px;border:1px solid #333"
+             ondragover="event.preventDefault()" ondrop="document.querySelector('output').textContent='Dropped'">Zone</div>
+        <output></output>
+    '''
+    drag_executor = FunctionExecutor(lambda req, **_: {'action': dict(
+        op='drag', target=ref(req['observation'], 'Card'), to=ref(req['observation'], 'Drop Zone'))})
+    with host.session(name='delayed-drag', app_identity='app', executor=drag_executor,
+                      cache=CacheConfig(directory=tmp_path / 'drag', mode='read-write')) as s:
+        s.page.set_content(drag_markup)
+        s.agent.act_once('Drop the card')
+        s.expect(s.page.locator('output')).to_have_text('Dropped')
+
+    with host.session(name='delayed-drag', app_identity='app', executor=drag_executor,
+                      cache=CacheConfig(directory=tmp_path / 'drag', strict=True)) as s:
+        s.page.set_content('''
+            <div id="card" draggable="true" aria-label="Card" style="width:80px;height:40px;background:#ccc">Card</div>
+            <output></output>
+            <script>
+              setTimeout(() => {
+                const z = document.createElement('div');
+                z.id = 'zone';
+                z.setAttribute('aria-label', 'Drop Zone');
+                z.style.cssText = 'width:120px;height:60px;border:1px solid #333';
+                z.textContent = 'Zone';
+                z.addEventListener('dragover', e => e.preventDefault());
+                z.addEventListener('drop', () => { document.querySelector('output').textContent = 'Dropped'; });
+                document.body.appendChild(z);
+              }, 80);
+            </script>
+        ''')
+        result = s.agent.act_once('Drop the card')
+        assert result.cache['mode'] == 'replay' and result.model_calls == 0
+        s.expect(s.page.locator('output')).to_have_text('Dropped')
+
+    secret = Secret('pw', 'TopSecret!123', purpose='password')
+    secret_executor = FunctionExecutor(lambda req, **_: {'action': dict(
+        op='fill_secret', target=ref(req['observation'], 'Password'), secret='pw')})
+    with host.session(name='delayed-secret', app_identity='app', executor=secret_executor,
+                      cache=CacheConfig(directory=tmp_path / 'secret', mode='read-write')) as s:
+        s.page.set_content('<input type="password" aria-label="Password" oninput="document.querySelector(\'output\').textContent=this.value.length ? \'Filled\' : \'\'"><output></output>')
+        s.agent.act_once('Enter password', {'pw': secret})
+        s.expect(s.page.locator('output')).to_have_text('Filled')
+
+    with host.session(name='delayed-secret', app_identity='app', executor=secret_executor,
+                      cache=CacheConfig(directory=tmp_path / 'secret', strict=True)) as s:
+        s.page.set_content('''
+            <output></output>
+            <script>
+              setTimeout(() => {
+                const i = document.createElement('input');
+                i.type = 'password';
+                i.setAttribute('aria-label', 'Password');
+                i.addEventListener('input', () => { document.querySelector('output').textContent = i.value.length ? 'Filled' : ''; });
+                document.body.prepend(i);
+              }, 80);
+            </script>
+        ''')
+        result = s.agent.act_once('Enter password', {'pw': secret})
+        assert result.cache['mode'] == 'replay' and result.model_calls == 0
+        s.expect(s.page.locator('output')).to_have_text('Filled')
+
+
+def test_hidden_css_override_tr_accname_block_pseudo_and_supp_pua(host):
+    with host.session(name='semantics-edge', app_identity='app') as s:
+        s.page.set_content('''
+            <style>
+              .shown[hidden] { display: block; }
+              .block-pseudo::before { content: "Go"; display: block; }
+            </style>
+            <div hidden id="truly-hidden">Hidden text</div>
+            <div hidden class="shown"><button>Overridden</button></div>
+            <div hidden="until-found" data-testid="uf">Findable</div>
+            <table><tr><td>Order 1</td><td><img alt="Flagged" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></td></tr></table>
+            <button class="block-pseudo">Now</button>
+            <button id="supp-pua">&#xF0193; Export</button>
+        ''')
+        view = s.observe()
+        names = {n['name'] for n in view['nodes']}
+        assert 'Overridden' in names
+        assert 'Hidden text' not in names
+        rows = [n for n in view['nodes'] if n['role'] == 'row']
+        assert rows and 'Order 1' in rows[0]['name'] and 'Flagged' in rows[0]['name']
+        assert 'Go Now' in names
+        assert 'Export' in names
+        # Supplementary PUA icon glyph still resolves via by="role"
+        target_el = s.engine.target(dict(by='role', value='button', name='Export'))
+        assert target_el.get_attribute('id') == 'supp-pua'
+
+
+def test_protected_app_scopes_headers_and_redacts_basic_auth(host):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    seen_app, seen_other = [], []
+
+    def start_server(bucket, body_factory, *, auth=False):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                bucket.append({k.lower(): v for k, v in self.headers.items()})
+                if auth and not self.headers.get('Authorization', '').startswith('Basic '):
+                    self.send_response(401)
+                    self.send_header('WWW-Authenticate', 'Basic realm="preview"')
+                    self.end_headers()
+                    return
+                body = body_factory()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f'http://127.0.0.1:{srv.server_address[1]}'
+
+    other_srv, other_url = start_server(seen_other, lambda: 'ok')
+    app_srv, app_url = start_server(
+        seen_app,
+        lambda: f'<h1>Protected</h1><script>fetch("{other_url}/ping").then(() => document.title = "done")</script>', auth=True,
+    )
+    try:
+        pw = Secret('basic_pw', 'SuperBasicPass!99')
+        with host.session(
+            name='protected-app',
+            app_identity='app',
+            base_url=app_url + '/',
+            headers={'X-Preview-Token': Secret('preview', 'PreviewSecretToken!')},
+            basic_auth=('admin', pw),
+        ) as s:
+            s.page.goto(app_url + '/')
+            s.page.wait_for_function("() => document.title === 'done'", timeout=3000)
+
+            assert seen_app and seen_other
+            assert "authorization" not in seen_app[0]
+            app_headers = next(headers for headers in seen_app if "authorization" in headers)
+            other_headers = seen_other[0]
+            assert app_headers.get('authorization', '').startswith('Basic ')
+            assert app_headers.get('x-preview-token') == 'PreviewSecretToken!'
+            assert 'authorization' not in other_headers
+            assert 'x-preview-token' not in other_headers
+            # Derived Basic token is redacted from session logs.
+            s.page.evaluate("token => console.warn('leaked ' + token)", app_headers['authorization'])
+            s.page.wait_for_timeout(50)
+            assert all(app_headers['authorization'] not in entry['text'] for entry in s.app_log)
+            assert any('<secret:credential>' in entry['text'] for entry in s.app_log)
+    finally:
+        app_srv.shutdown()
+        other_srv.shutdown()
+
+
+def test_stackable_on_dialog_custom_attach_testid_date_input_and_viewport_persist(host):
+    with host.session(name='dialog-and-viewport', app_identity='app') as s:
+        s.page.set_content('''
+            <input type="date" id="dt">
+            <a href="about:blank" target="_blank" rel="noopener" id="open">Open</a>
+        ''')
+        seen = []
+        off1 = s.on_dialog(lambda d: (seen.append(('first', d.message)), d.dismiss()))
+        off2 = s.on_dialog(lambda d: (seen.append(('second', d.message)), d.accept()))
+        assert s.page.evaluate("confirm('step-1')") is True
+        off2()
+        assert s.page.evaluate("confirm('step-2')") is False
+        off1()
+        assert seen == [('second', 'step-1'), ('first', 'step-2')]
+
+        # Untargeted type(replace=True) works on <input type="date">
+        s.page.locator('#dt').focus()
+        s.engine.perform(dict(op='type', value='2026-12-02', replace=True), timeout=3)
+        assert s.page.locator('#dt').input_value() == '2026-12-02'
+
+        # resize_viewport persists onto newly opened tabs
+        s.engine.perform(dict(op='resize_viewport', width=640, height=480), timeout=3)
+        with s.page.context.expect_page() as new_tab:
+            s.page.locator('#open').click()
+        popup = new_tab.value
+        assert popup.viewport_size == {'width': 640, 'height': 480}
+
+        # Web.attach supports custom test_id_attribute
+        custom_page = s.page.context.new_page()
+        custom_page.set_content('<button data-qa="submit-order">Submit</button>')
+        with Web.attach(custom_page, name='custom-qa', app_identity='app', test_id_attribute='data-qa') as attached:
+            view = attached.observe()
+            btn = next(n for n in view['nodes'] if n['name'] == 'Submit')
+            assert btn['test_id'] == 'submit-order'
+        custom_page.close()
+
+
+def test_media_emulation_permissions_dialog_latch_and_semantics_edge_cases(host):
+    with host.session(
+        name='media-and-permissions',
+        app_identity='app',
+        color_scheme='dark',
+        reduced_motion='reduce',
+        permissions=('clipboard-read',),
+    ) as s:
+        s.page.set_content('''
+            <a href="about:blank" target="_blank" id="open">Open</a>
+            <input type="hidden" style="display:block;width:40px;height:20px" value="x">
+            <label style="display:contents"><input type="checkbox" style="width:0;height:0;border:0;padding:0">Boxless</label>
+            <dialog id="d1"><button>Top Dialog</button></dialog>
+            <dialog id="d2"><button>Bottom Dialog</button></dialog>
+        ''')
+        assert s.page.evaluate("matchMedia('(prefers-color-scheme: dark)').matches") is True
+        assert s.page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches") is True
+
+        # New popup inherits emulated media, and emulate_media updates all open tabs.
+        with s.page.context.expect_page() as opened:
+            s.page.locator('#open').click()
+        popup = opened.value
+        assert popup.evaluate("matchMedia('(prefers-color-scheme: dark)').matches") is True
+        s.emulate_media(color_scheme='light')
+        assert s.page.evaluate("matchMedia('(prefers-color-scheme: light)').matches") is True
+        assert popup.evaluate("matchMedia('(prefers-color-scheme: light)').matches") is True
+        popup.close()
+
+        # CSS-overridden <input type="hidden"> is never emitted with role="none".
+        view = s.observe()
+        assert not any(node['role'] == 'none' for node in view['nodes'])
+
+        # Stacked modal dialogs opened out of DOM order pick the last-shown dialog even after blur.
+        s.page.evaluate("""() => {
+            const d1 = document.querySelector('#d1');
+            const d2 = document.querySelector('#d2');
+            d2.showModal();
+            d1.showModal();
+            document.activeElement?.blur?.();
+        }""")
+        modal_view = s.observe()
+        names = [node['name'] for node in modal_view['nodes']]
+        assert 'Top Dialog' in names and 'Bottom Dialog' not in names
+        s.page.evaluate("() => { document.querySelector('#d1').close(); document.querySelector('#d2').close(); }")
+
+        # Dialog string shortcuts + identity-based duplicate unsubscribe.
+        off_accept = s.on_dialog('accept')
+        assert s.page.evaluate("confirm('shortcut')") is True
+        off_accept()
+        seen = []
+
+        def handler(dialog):
+            seen.append(dialog.message)
+            dialog.accept()
+
+        off_a = s.on_dialog(handler)
+        off_b = s.on_dialog(handler)
+        off_b()  # Removes only the second registration, leaving off_a active.
+        assert s.page.evaluate("confirm('still-handled')") is True
+        assert seen == ['still-handled']
+        off_a()
+
+        # A handler that forgets to accept/dismiss auto-dismisses (no hang) and latches an error.
+        off_forgot = s.on_dialog(lambda dialog: None)
+        assert s.page.evaluate("confirm('unanswered')") is False
+        off_forgot()
+        with pytest.raises(E2EError, match='without calling accept or dismiss'):
+            s.observe()
+
+        # A handler that raises auto-dismisses and latches the error onto the next step.
+        def broken(dialog):
+            raise RuntimeError('handler boom')
+
+        off_broken = s.on_dialog(broken)
+        assert s.page.evaluate("confirm('explode')") is False
+        off_broken()
+        with pytest.raises(E2EError, match='handler boom'):
+            s.observe()
+
+
+def test_session_routes_header_override_fetch_abort_latch_and_wait_for_response(host):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    seen_headers = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_headers.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+            if self.path == '/api/echo':
+                body = json.dumps({'hdr': self.headers.get('X-App-Token'), 'extra': self.headers.get('X-Extra')})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body.encode())
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(b'<h1>Route Test</h1>')
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{srv.server_address[1]}'
+    try:
+        with host.session(
+            name='routes-test',
+            app_identity='app',
+            base_url=base + '/',
+            headers={'X-App-Token': 'protected-token'},
+        ) as s:
+            s.page.goto(base + '/')
+
+            # ProtectedApp replaces same-named page header case-insensitively on fetch
+            echo = s.evaluate("() => fetch('/api/echo', {headers: {'x-app-token': 'page-stale'}}).then(r => r.json())")
+            assert echo['hdr'] == 'protected-token'
+
+            # session.route fulfill JSON + multiline set-cookie + unroute
+            unroute_mock = s.route('**/api/mock*', lambda route: route.fulfill(
+                status=200,
+                json={'mocked': True},
+                headers={'Set-Cookie': 'r1=a; Path=/\nr2=b; Path=/'},
+            ))
+            mocked = s.evaluate("() => fetch('/api/mock?x=1').then(r => r.json())")
+            assert mocked == {'mocked': True}
+            cookie_names = {c['name'] for c in s.cookies()}
+            assert {'r1', 'r2'} <= cookie_names
+            unroute_mock()
+            with_null = s.route('**/api/null', lambda route: route.fulfill(json=None))
+            response = s.wait_for_response('**/api/null', trigger=lambda: s.evaluate("() => { void fetch('/api/null'); }"))
+            assert response.headers['content-type'] == 'application/json'
+            assert response.body() == b'null'
+            with_null()
+
+            # route.continue_ merges ProtectedApp headers & adds custom header
+            s.route('**/api/echo', lambda route: route.continue_(headers={'X-Extra': 'from-route'}))
+            echo2 = s.evaluate("() => fetch('/api/echo', {headers: {'x-app-token': 'stale'}}).then(r => r.json())")
+            assert echo2 == {'hdr': 'protected-token', 'extra': 'from-route'}
+
+            # route.fetch() modifies real upstream response + unroute_all preserves ProtectedApp
+            s.unroute_all()
+            s.route('**/api/echo', lambda route: route.fulfill(
+                status=200,
+                json={**route.fetch().json(), 'wrapped': True},
+            ))
+            wrapped = s.evaluate("() => fetch('/api/echo').then(r => r.json())")
+            assert wrapped['hdr'] == 'protected-token' and wrapped['wrapped'] is True
+            s.unroute_all()
+            after_unroute = s.evaluate("() => fetch('/api/echo').then(r => r.json())")
+            assert after_unroute['hdr'] == 'protected-token' and 'wrapped' not in after_unroute
+
+            # wait_for_response returns safe WebResponse
+            s.page.evaluate("() => setTimeout(() => fetch('/api/echo'), 40)")
+            resp = s.wait_for_response('**/api/echo', timeout=5)
+            assert resp.status == 200 and resp.json()['hdr'] == 'protected-token'
+
+            # Undecided route aborts without hanging and latches error to next step
+            off_undecided = s.route('**/api/hang', lambda route: None)
+            s.page.evaluate("() => fetch('/api/hang').catch(() => 'aborted')")
+            off_undecided()
+            with pytest.raises(E2EError, match='without calling'):
+                s.observe()
+
+            # Throwing route handler aborts and latches error
+            def boom(route):
+                raise RuntimeError('route boom')
+
+            off_boom = s.route('**/api/boom', boom)
+            s.page.evaluate("() => fetch('/api/boom').catch(() => 'aborted')")
+            off_boom()
+            with pytest.raises(E2EError, match='route boom'):
+                s.observe()
+
+            # Aborted main-document navigation raises ACTION_FAILED attributing the route abort
+            off_abort = s.route('**/blocked-nav', lambda route: route.abort())
+            with pytest.raises(E2EError, match='route aborted') as nav_exc:
+                s.engine.perform({'op': 'navigate', 'url': base + '/blocked-nav'}, timeout=5)
+            assert nav_exc.value.code == 'ACTION_FAILED'
+            off_abort()
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.parametrize('finishes', [True, False])
+def test_response_header_wait_and_body_read_have_separate_budgets(host, finishes):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+    import time
+
+    release = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.partition('?')[0] != '/stream':
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', '4')
+            self.end_headers()
+            if release.wait(5) and finishes:
+                self.wfile.write(b'null')
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f'http://127.0.0.1:{server.server_port}/'
+        try:
+            with host.session(name='response', app_identity='app', base_url=base,
+                              agent=AgentConfig(action_timeout=0.4)) as s:
+                response = s.wait_for_response('**/stream*', timeout=0.8,
+                                               trigger=lambda: s.goto('/stream?mode=json', wait_until='commit'))
+                assert response.status == 200
+                assert s.wait_for_url('/stream?mode=json', timeout=0.2) == base + 'stream?mode=json'
+                assert s.wait_for_url(re.compile(r'/str.*mode=json$'), timeout=0.2) == base + 'stream?mode=json'
+                if finishes:
+                    time.sleep(0.85)
+                    release.set()
+                    assert response.json() is None
+                    assert response.body() == b'null'
+                    return
+                with pytest.raises(E2EError, match='response body did not finish') as caught:
+                    response.text()
+                assert caught.value.code == 'STEP_TIMEOUT'
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+
+
+def test_wait_for_popup_uses_an_app_tab_even_after_explicit_new_tab(host):
+    with host.session(name='popup', app_identity='app') as s:
+        opener = s.new_tab()
+        background = s.page
+        background.set_content('<a href="about:blank" target="_blank" rel="noopener">Open</a>')
+        s.switch_tab(1)
+
+        def trigger():
+            s.new_tab()
+            background.get_by_role('link').click()
+
+        popup = s.wait_for_popup(trigger)
+        assert popup > opener + 1
+        assert s.tabs()['active_tab'] == popup
+        assert s.page.url == 'about:blank'
+
+
+def test_safe_evaluate_downloads_init_script_context_options_state_style_tabs_and_semantics(host, tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith('/dl/'):
+                fname = self.path.rsplit('/', 1)[-1]
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
+                self.end_headers()
+                self.wfile.write(f'content-of-{fname}'.encode())
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(b'''
+                <div style="display:contents" role="button" id="dc-btn" onclick="this.dataset.clicked='1'">
+                    <img alt="Save icon" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">
+                </div>
+                <img alt="Brand Logo" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">
+                <p id="styled" style="color: rgb(10, 20, 30); font-weight: 700">Styled</p>
+                <a id="dl1" href="/dl/report.txt">Download 1</a>
+                <a id="dl2" href="/dl/report.txt">Download 2</a>
+            ''')
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{srv.server_address[1]}'
+    init_file = tmp_path / 'session_init.js'
+    init_file.write_text('window.__fromInitScript = "ready";', encoding='utf-8')
+    try:
+        with host.session(
+            name='context-and-helpers',
+            app_identity='app',
+            user_agent='CustomE2EAgent/2.0',
+            locale='de-DE',
+            timezone_id='Asia/Tokyo',
+        ) as s:
+            s.add_init_script(init_file)
+            s.add_init_script('settings => { window.testSettings = settings; }', {'locale': '中文', '__proto__': 'literal'})
+            s.page.goto(base + '/')
+
+            # Context options + init script + environment facts
+            assert s.evaluate("() => navigator.userAgent") == 'CustomE2EAgent/2.0'
+            assert s.evaluate("() => navigator.language") == 'de-DE'
+            assert s.evaluate("() => Intl.DateTimeFormat().resolvedOptions().timeZone") == 'Asia/Tokyo'
+            assert s.evaluate("() => window.__fromInitScript") == 'ready'
+            assert s.evaluate("() => [testSettings.locale, testSettings.__proto__]") == ['中文', 'literal']
+            env = s.environment
+            assert env.get('user_agent') == 'CustomE2EAgent/2.0' and env.get('browser')
+
+            # Semantic fixes: display:contents with explicit ARIA role + by="role" "image" alias
+            view = s.observe()
+            assert any(n['role'] == 'button' and n['name'] == 'Save icon' for n in view['nodes'])
+            img_loc = s.engine.target(dict(by='role', value='image', name='Brand Logo'))
+            assert img_loc.get_attribute('alt') == 'Brand Logo'
+
+            # read_style
+            styles = s.read_style(dict(by='css', value='#styled'), ['color', 'font-weight'])
+            assert styles == {'color': 'rgb(10, 20, 30)', 'font-weight': '700'}
+
+            # Cookies + capture_state
+            s.set_cookies([{'name': 'sid', 'value': 'abc123', 'url': base + '/'}])
+            assert any(c['name'] == 'sid' and c['value'] == 'abc123' for c in s.cookies())
+            s.evaluate("() => localStorage.setItem('theme', 'dark')")
+            state = s.capture_state()
+            assert any(c['name'] == 'sid' for c in state['cookies'])
+            assert any(
+                item['name'] == 'theme' and item['value'] == 'dark'
+                for origin_entry in state['origins']
+                for item in origin_entry.get('localStorage', [])
+            )
+            s.clear_cookies(name='sid')
+            assert not any(c['name'] == 'sid' for c in s.cookies())
+
+            # Tabs helpers
+            tab2 = s.new_tab()
+            assert tab2 == 2 and s.tabs()['active_tab'] == 2
+            s.switch_tab(1)
+            assert s.tabs()['active_tab'] == 1
+
+            # Downloads: single + multiple with unique sanitized filenames
+            from pathlib import Path
+            dl_dir = tmp_path / 'downloads'
+            dl_dir.mkdir()
+            previous = dl_dir / '001-report.txt'
+            previous.write_text('previous download', encoding='utf-8')
+            single = s.wait_for_download(lambda: s.page.locator('#dl1').click(), directory=dl_dir)
+            assert single.suggested_filename == 'report.txt'
+            assert Path(single.absolute_path).read_text(encoding='utf-8') == 'content-of-report.txt'
+            assert single.path.endswith('report.txt')
+            assert previous.read_text(encoding='utf-8') == 'previous download'
+
+            pair = s.wait_for_downloads(
+                lambda: (s.page.locator('#dl1').click(), s.page.locator('#dl2').click()),
+                count=2,
+                directory=dl_dir,
+            )
+            assert len(pair) == 2 and len({f.path for f in pair}) == 2
+
+            # Tamper-resistant evaluate survives deleted window.JSON / Object.keys
+            assert s.evaluate("() => { delete window.JSON; Object.keys = null; return {survived: true}; }") == {'survived': True}
+            with pytest.raises(E2EError, match='INVALID_ARGUMENT'):
+                s.evaluate("() => Number.NaN")
+            with pytest.raises(E2EError) as eval_err:
+                s.evaluate("() => { throw new Error('eval boom'); }")
+            assert eval_err.value.code == 'EVALUATE_FAILED'
+
+            # Broken main-world built-ins during observe report EVALUATE_FAILED
+            s.page.evaluate("() => { window.Map = undefined; }")
+            with pytest.raises(E2EError) as obs_err:
+                s.observe()
+            assert obs_err.value.code == 'EVALUATE_FAILED'
+    finally:
+        srv.shutdown()
+
+
+def test_deterministic_lifecycle_and_selector_union(host):
+    with host.session(name="lifecycle", app_identity="app",
+                      init_scripts=("const broken =", "window.afterBrokenScript = 42")) as s:
+        s.goto("about:blank")
+        assert s.evaluate("() => window.afterBrokenScript") == 42
+        assert s.evaluate("x => x === null", None) is True
+        with pytest.raises(E2EError, match="STEP_TIMEOUT"):
+            s.evaluate("() => new Promise(() => {})", timeout=0.15)
+        s.page.set_content("""
+            <button>Match</button><div id="host"></div>
+            <script>
+            document.querySelector('#host').attachShadow({mode:'closed'}).innerHTML =
+                '<button>Match</button><input aria-labelledby="a b"><span id="a">One</span><span id="b">Two</span>';
+            </script>
+        """)
+        locator = s.engine.target({"by": "role", "value": "button", "name": "mat", "exact": False})
+        assert locator.count() == 2
+        assert s.engine.target({"by": "text", "value": "Match"}).count() == 2
+        assert s.engine.target({"by": "label", "value": "Two"}).count() == 1
+        assert s.engine.target({"by": "css", "value": "#b"}).text_content() == "Two"
+        assert s.page.locator("e2e-roots=").get_by_text("Two", exact=True).count() == 1
+        s.page.locator("body").evaluate("""el => el.insertAdjacentHTML('beforeend',
+          '<ul><li>Item value</li></ul><button value="internal-token">Click <q>here</q></button>' +
+          '<div role="presentation">Welcome</div><button style="display:contents"><img alt="Save"></button>')""")
+        observed = s.observe()["nodes"]
+        nodes = {node["name"]: node for node in observed}
+        assert not nodes["Item value"]["value"] and not nodes["Click here"]["value"]
+        assert any(node.get("text") == "Welcome" for node in observed)
+        assert any(node["role"] == "button" and node["name"] == "Save" for node in observed)
+        state = s.capture_state()
+        s.set_viewport(600, 500)
+        popup = s.wait_for_popup(lambda: s.page.evaluate("window.open('about:blank')"))
+        assert s.tabs()["active_tab"] == popup and s.page.viewport_size == {"width": 600, "height": 500}
+        s.close_tab(popup)
+        assert s.tabs()["active_tab"] == 1
+        s.restore_state(state)
+        assert s.page.viewport_size == {"width": 600, "height": 500}
+        s.restart()
+        assert s.tabs()["tab_count"] == 1
+        s.reset()
+        assert s.capture_state() == {"cookies": [], "origins": []}
+
+
+def test_native_browser_executes_same_document_ref_batch_and_saves_pixel_evidence(host, tmp_path, monkeypatch):
+    def decide(request, *, timeout):
+        if request["kind"] == "assert":
+            assert request["observation"]["pixel_only"] and not request["observation"]["nodes"]
+            assert request["screenshot"]
+            return {"passed": True, "reason": "observed"}
+        if not request["history"]:
+            view = request["observation"]
+            return {"actions": [dict(op="fill", target=ref(view, "Name"), value="Ada"),
+                                dict(op="fill", target=ref(view, "City"), value="Paris"),
+                                dict(op="click", target=ref(view, "Save"))]}
+        return {"done": True}
+
+    with host.session(name="batch-refs", app_identity="app", executor=FunctionExecutor(decide),
+                      artifacts_dir=tmp_path, cache=CacheConfig(mode="off")) as s:
+        s.page.set_content("""
+            <input aria-label="Name"><input aria-label="City">
+            <button onclick="setTimeout(() => document.querySelector('output').value = 'Saved', 100)">Save</button>
+            <output></output>
+        """)
+        after_save = []
+
+        def after_action(event):
+            if event["action"]["op"] == "click":
+                after_save.append(s.page.locator("output").text_content())
+
+        result = s.agent.act("Save Name and City", {"name": "Ada", "city": "Paris"}, on_action=after_action)
+        assert (result.actions, result.model_calls) == (3, 2) and after_save == ["Saved"]
+        def fail_if_semantics_are_read(**kwargs):
+            raise AssertionError("pure-pixel judgments must skip semantic observation")
+
+        monkeypatch.setattr(s.engine, "observe", fail_if_semantics_are_read)
+        s.agent.assert_("A confirmation is visible", vision="only", screenshot=True)
+        assert (tmp_path / "assert-001.png").read_bytes().startswith(b"\x89PNG")
+
+
+def test_optional_video_follows_tabs_and_retains_only_failed_runs(host, tmp_path):
+    for fail in (False, True):
+        with host.session(name="video", app_identity="app", artifacts_dir=tmp_path) as s:
+            if not hasattr(s.page, "screencast"):
+                pytest.skip("this Playwright version does not support screencasts")
+            s.start_video(retain_on_failure=True)
+            s.page.set_content("<h1>Initial frame</h1>")
+            tab = s.new_tab()
+            s.page.set_content("<h1>Second frame</h1>")
+            assert tab == s.tabs()["active_tab"]
+            segments = s.stop_video()
+            assert len(segments) == 2 and all(segment.path.stat().st_size > 0 for segment in segments)
+            if fail:
+                with pytest.raises(AssertionError):
+                    s.verify(lambda: False)
+        assert all(segment.path.exists() == fail for segment in segments)

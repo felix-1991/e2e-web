@@ -94,7 +94,13 @@ with patch('playwright.sync_api.sync_playwright', return_value=Mock(start=Mock(r
         with Web.attach(page, name='explicit-limits', app_identity='test',
                         observation=ObservationConfig(max_nodes=80)) as session:
             assert session.engine.observation == ObservationConfig(max_nodes=80)
-playwright.chromium.launch.assert_called_once_with(chromium_sandbox=sys.platform != "linux", headless=True, executable_path='/configured/chrome')
+playwright.chromium.launch.assert_called_once_with(
+    chromium_sandbox=sys.platform != "linux",
+    headless=True,
+    executable_path='/configured/chrome',
+    handle_sigint=False,
+    handle_sigterm=False,
+)
 """],
         cwd=tmp_path, env=env, check=True, capture_output=True,
     )
@@ -142,18 +148,40 @@ def test_browser_defaults_and_overrides(monkeypatch, playwright_driver):
     monkeypatch.setenv("E2E_HEADLESS", " ")
     monkeypatch.delenv("E2E_CHROMIUM_EXECUTABLE", raising=False)
     with Web():
-        playwright_driver.chromium.launch.assert_called_once_with(chromium_sandbox=sys.platform != "linux", headless=True)
+        playwright_driver.chromium.launch.assert_called_once_with(
+            chromium_sandbox=sys.platform != "linux", headless=True, handle_sigint=False, handle_sigterm=False,
+        )
 
     monkeypatch.setenv("E2E_HEADLESS", " OFF ")
     monkeypatch.setenv("E2E_CHROMIUM_EXECUTABLE", "/env/chrome")
     with Web():
-        playwright_driver.chromium.launch.assert_called_with(chromium_sandbox=sys.platform != "linux", headless=False, executable_path="/env/chrome")
+        playwright_driver.chromium.launch.assert_called_with(
+            chromium_sandbox=sys.platform != "linux",
+            headless=False,
+            executable_path="/env/chrome",
+            handle_sigint=False,
+            handle_sigterm=False,
+        )
     with Web(headless=True, executable_path="/explicit/chrome", launch_options={"headless": False}):
-        playwright_driver.chromium.launch.assert_called_with(chromium_sandbox=sys.platform != "linux", headless=True, executable_path="/explicit/chrome")
+        playwright_driver.chromium.launch.assert_called_with(
+            chromium_sandbox=sys.platform != "linux",
+            headless=True,
+            executable_path="/explicit/chrome",
+            handle_sigint=False,
+            handle_sigterm=False,
+        )
     with Web(launch_options={"executable_path": "/launch/chrome", "headless": True}):
-        playwright_driver.chromium.launch.assert_called_with(chromium_sandbox=sys.platform != "linux", headless=True, executable_path="/launch/chrome")
+        playwright_driver.chromium.launch.assert_called_with(
+            chromium_sandbox=sys.platform != "linux",
+            headless=True,
+            executable_path="/launch/chrome",
+            handle_sigint=False,
+            handle_sigterm=False,
+        )
     with Web(browser_type="firefox"):
-        playwright_driver.firefox.launch.assert_called_once_with(headless=False)
+        playwright_driver.firefox.launch.assert_called_once_with(
+            headless=False, handle_sigint=False, handle_sigterm=False,
+        )
 
 
 def test_invalid_browser_setting_names_the_variable(monkeypatch, playwright_driver):

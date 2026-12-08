@@ -97,7 +97,7 @@ def new_tab(session: WebSession) -> None:
     opener_url = session.page.url
     agent = session.agent
     agent.act("点击一次「Click Here」链接。等新标签页出现后切换过去，并保持该标签页打开。")
-    heading = agent.extract("提取当前标签页的主标题，保留网页原文。", schema={"type": "string"})
+    heading = agent.extract("提取当前标签页的主标题，保留网页原文。")
     print(f"新标签页标题：{heading}")
     if session.artifacts_dir is not None:
         session.screenshot(session.artifacts_dir / "new-tab.png")

@@ -58,7 +58,10 @@ def _unfilter(raw: bytes, width: int, height: int, bpp: int) -> bytearray:
         offset += 1
         row = bytearray(raw[offset:offset + stride])
         offset += stride
-        if filter_type == 1:
+        if filter_type in {2, 4} and row.count(0) == stride:
+            # Up and Paeth both reconstruct the preceding row from zero deltas.
+            row = previous
+        elif filter_type == 1:
             for index in range(bpp, stride):
                 row[index] = (row[index] + row[index - bpp]) & 0xFF
         elif filter_type == 2:
@@ -94,21 +97,33 @@ def _resize(pixels: bytearray, width: int, height: int, bpp: int,
         end = max(start + 1, (x + 1) * width // target_width)
         spans.append((start, end))
     output = bytearray(target_width * target_height * bpp)
+    source_stride = width * bpp
+    target_stride = target_width * bpp
+    recent_rows = {}
     offset = 0
     for y in range(target_height):
         first = y * height // target_height
         last = max(first + 1, (y + 1) * height // target_height)
         count = (last - first)
+        # Screenshots often repeat whole rows. A box filter gives the same
+        # result for identical source rows and sampling spans.
+        source_rows = pixels[first * source_stride:last * source_stride]
+        recent = recent_rows.get(count)
+        if recent is not None and recent[0] == source_rows:
+            output[offset:offset + target_stride] = recent[1]
+            offset += target_stride
+            continue
         for start, end in spans:
             divisor = count * (end - start)
             for channel in range(bpp):
                 total = 0
                 for source_y in range(first, last):
-                    base = source_y * width * bpp
+                    base = source_y * source_stride
                     for source_x in range(start, end):
                         total += pixels[base + source_x * bpp + channel]
                 output[offset] = total // divisor
                 offset += 1
+        recent_rows[count] = (source_rows, output[offset - target_stride:offset])
     return output
 
 
