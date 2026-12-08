@@ -3,110 +3,106 @@ layout: home
 
 hero:
   name: e2e-web
-  text: 精准定位与自然语言并行的 Python 网页自动化 SDK
-  tagline: 基于同步 Playwright：既可以用定位器与断言稳定控制页面，也可以接入大模型用自然语言执行任务、验证结果并自动缓存回放。
+  text: AI 语义驱动的 Python 网页自动化 SDK
+  tagline: 基于同步 Playwright：用结构化语义树让 AI 理解并操作页面，同时无缝结合传统定位断言与语义缓存回放。
   image:
     src: /logo.svg
     alt: e2e-web
   actions:
     - theme: brand
-      text: 5 分钟快速上手
+      text: 快速开始
       link: /guide/quickstart
     - theme: alt
-      text: 配置自然语言 Agent
+      text: AI 语义模式
       link: /guide/agent
     - theme: alt
-      text: SDK 使用参考
+      text: SDK 参考
       link: /usage
 
 features:
-  - icon: 🎯
-    title: 确定性定位与断言
-    details: 通过 session.screen 定位控件、使用秒级超时与自动等待，支持软断言、轮询断言和视觉截图基线。
-    link: /guide/locators
-    linkText: 了解定位与断言
   - icon: 🤖
-    title: 自然语言驱动页面
-    details: 接入 DeepSeek 或任意兼容 Chat Completions 的模型，用 act、wait_for、assert_、extract 描述业务流程。
+    title: AI 语义树驱动
+    details: 默认发送结构化语义树与增量 diff，纯文本模型即可稳定执行 act / wait_for / assert_ / extract，复杂场景按需视觉。
     link: /guide/agent
-    linkText: 接入 AI 模型
+    linkText: AI 语义模式
+  - icon: 🧩
+    title: AI + 工程自由混合
+    details: 同一会话内混用自然语言与 session.screen / session.expect / 原生 session.page，完全沿用既有 Playwright 习惯。
+    link: /guide/locators
+    linkText: 混合与定位
   - icon: ⚡
-    title: 录制缓存与 CI 回放
-    details: 本地自动录制经断言确认的语义动作，CI 启用只读或严格回放模式，降低模型开销并保持测试稳定。
+    title: 语义缓存与自愈回放
+    details: 断言确认后的 AI 动作自动沉淀为语义锚点缓存，CI 零决策高速回放，页面微调时本地自动自愈。
     link: /guide/caching
-    linkText: 查看缓存与 CI 实践
+    linkText: 缓存与隐私
   - icon: 🧪
-    title: 无缝融入测试框架
-    details: 不绑定私有测试运行器，可直接用于 Python 脚本、pytest、unittest，也能通过 Web.attach() 借用已有 Page。
+    title: 无缝接入测试框架
+    details: 直接用于 pytest、unittest，或通过 Web.attach(page) 零改造增强现有 pytest-playwright 用例。
     link: /guide/testing
-    linkText: 接入测试项目
+    linkText: 接入测试框架
   - icon: 🔒
-    title: Secret 隔离与自动脱敏
-    details: Secret 仅在填表边界解析，密码框与敏感信息自动脱敏并从观察、历史、日志和截图中隔离。
-    link: /guide/caching#secret-动态参数与隐私
-    linkText: 了解安全机制
+    title: Secret 隔离脱敏
+    details: 密码与令牌绝不发给模型，仅在填表边界解析，日志、缓存、历史与截图全链路脱敏遮罩。
+    link: /guide/caching#secret-与-unique
+    linkText: 隐私机制
   - icon: 📽️
-    title: 完整证据链便于排错
-    details: 自动记录 steps.json、页面控制台/网络日志、AI 交互轨迹和失败录屏，定位偶现问题有据可查。
-    link: /guide/caching#证据-录屏与调试
-    linkText: 查看调试与证据
+    title: 统一证据链
+    details: AI 与确定性步骤统一产出 steps.json、页面控制台/网络日志、脱敏 ai-trace.json 与失败录屏。
+    link: /guide/caching#证据与录屏
+    linkText: 证据与调试
 ---
 
 <div class="home-section">
   <div class="home-section-header">
-    <h2>30 秒看懂 e2e-web 的两种写法</h2>
-    <p>可以从零模型依赖的确定性脚本起步，也可以在复杂交互中按需引入自然语言 Agent，两者能在同一个会话中自由混用。</p>
+    <h2>三种用法，一套会话</h2>
+    <p>先用 AI 语义模式表达业务意图，再结合确定性工程控制；无需模型时也可沿用传统写法。</p>
   </div>
 
 ::: code-group
 
-```python [确定性定位（无需模型）]
-from e2e_web import Web
-
-with Web() as web, web.session(name="profile", app_identity="my-app") as session:
-    session.goto("https://your-app.example/profile")
-    email = session.screen.get_by_label("Email")
-    email.fill("demo@example.test")
-    session.screen.get_by_role("button", "保存").click()
-    session.expect(session.screen.get_by_role("status")).to_have_text("已保存")
-```
-
-```python [自然语言 Agent]
-from e2e_web import CacheConfig, DeepSeekExecutor, Web
-
-model = DeepSeekExecutor()
+```python [AI 语义模式]
+from e2e_web import DeepSeekExecutor, Web
 
 with Web() as web, web.session(
     name="search",
     app_identity="my-app",
-    executor=model,
-    cache=CacheConfig(directory=".e2e/cache"),
-    artifacts_dir=".e2e/evidence/search",
+    executor=DeepSeekExecutor(),
 ) as session:
     session.goto("https://your-app.example/search")
-    session.agent.act("在搜索框输入 {query} 并提交搜索", {"query": "分布式系统"})
-    session.agent.wait_for("搜索结果列表加载完成", timeout=15)
+    session.agent.act("在搜索框输入 {query} 并提交", {"query": "分布式系统"})
     session.agent.assert_("结果列表中至少包含一条与 {query} 相关的条目", {"query": "分布式系统"})
+    top_title = session.agent.extract("提取第一条结果的标题")  # 默认返回 str
 ```
 
-```python [混合模式（推荐）]
-from e2e_web import DeepSeekExecutor, Secret, Web
+```python [AI + 工程混合（推荐）]
+from e2e_web import CacheConfig, DeepSeekExecutor, Web
 
 with Web() as web, web.session(
     name="checkout",
     app_identity="shop",
     base_url="https://shop.example",
     executor=DeepSeekExecutor(),
+    cache=CacheConfig(directory=".e2e/cache"),
 ) as session:
-    # 1. 关键入口用确定性操作，快且稳
-    session.goto("/login")
-    session.fill_secret({"by": "label", "value": "密码"}, Secret("password", "s3cr3t!", purpose="password"))
-    session.screen.get_by_role("button", "登录").click()
-
-    # 2. 复杂多步交互交给 Agent，再用确定性断言确认结果与缓存
-    session.agent.act("将第一件现货商品加入购物车并进入结算页")
+    # 固定入口：确定性操作，0 Token
+    session.goto("/catalog")
+    # 复杂多步交互：交给 AI 语义模式
+    session.agent.act("筛选有货的机械键盘，将第一件加入购物车并去结算")
+    # 关键结果：确定性断言精确核对，并自动锁定上一步 AI 缓存
     session.wait_for_url("/checkout")
     session.expect(session.screen.get_by_role("heading")).to_have_text("订单确认")
+```
+
+```python [传统确定性模式]
+from e2e_web import Web
+
+# 零模型依赖，沿用熟悉的 Playwright 定位与断言
+with Web() as web, web.session(name="profile", app_identity="my-app") as session:
+    session.goto("https://your-app.example/profile")
+    email = session.screen.get_by_label("Email")
+    email.fill("demo@example.test")
+    session.screen.get_by_role("button", "保存").click(timeout=5)
+    session.expect(session.screen.get_by_role("status")).to_have_text("已保存")
 ```
 
 :::
@@ -115,27 +111,32 @@ with Web() as web, web.session(
 
 <div class="home-section">
   <div class="home-section-header">
-    <h2>按你的目标选择上手路径</h2>
-    <p>不需要一次看完所有文档，选一条最贴近当前需求的主线即可跑通。</p>
+    <h2>上手路线</h2>
   </div>
   <div class="home-paths">
     <a class="home-path-card" href="/guide/quickstart">
-      <span class="home-path-step">路径 1 · 零配置跑通</span>
-      <h3>第一次接触 e2e-web</h3>
-      <p>安装 Python 依赖与 Chromium，用 10 行代码跑通首个本地表单用例，无需任何 API Key。</p>
-      <span class="home-path-link">进入快速开始 →</span>
+      <span class="home-path-step">01</span>
+      <h3>快速开始</h3>
+      <p>安装 Chromium，先跑通首个 AI 语义用例（附零 Key 传统示例）。</p>
+      <span class="home-path-link">开始 →</span>
     </a>
     <a class="home-path-card" href="/guide/agent">
-      <span class="home-path-step">路径 2 · 接入大模型</span>
-      <h3>想用自然语言驱动网页</h3>
-      <p>配置 DeepSeek 或兼容 Chat Completions 的服务，掌握 act / wait_for / assert_ / extract 的最佳实践。</p>
-      <span class="home-path-link">配置自然语言 Agent →</span>
+      <span class="home-path-step">02</span>
+      <h3>AI 语义模式</h3>
+      <p>语义树原理、act / wait_for / assert_ / extract 与按需视觉。</p>
+      <span class="home-path-link">了解 →</span>
     </a>
-    <a class="home-path-card" href="/guide/testing">
-      <span class="home-path-step">路径 3 · 融入现有工程</span>
-      <h3>已有 pytest 或 Playwright 项目</h3>
-      <p>了解 pytest fixture、unittest 接入方式，或用 Web.attach() 直接增强现有的同步 Page。</p>
-      <span class="home-path-link">查看测试项目集成 →</span>
+    <a class="home-path-card" href="/guide/locators">
+      <span class="home-path-step">03</span>
+      <h3>混合与定位</h3>
+      <p>AI 与确定性代码分工、传统定位断言及页面控制。</p>
+      <span class="home-path-link">查看 →</span>
+    </a>
+    <a class="home-path-card" href="/guide/caching">
+      <span class="home-path-step">04</span>
+      <h3>缓存与工程落地</h3>
+      <p>语义锚点回放、Secret 隐私隔离与 pytest / CI 接入。</p>
+      <span class="home-path-link">接入 →</span>
     </a>
   </div>
 </div>

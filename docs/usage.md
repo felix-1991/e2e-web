@@ -1,6 +1,6 @@
 # e2e-web 使用参考
 
-本页是 `e2e-web` 的完整配置与 API 参考手册。如果你是初次上手，建议先按顺序阅读 [快速开始](/guide/quickstart)、[定位器与确定性断言](/guide/locators) 和 [用自然语言操作页面](/guide/agent)；可运行的集成示例见 [示例指南](https://github.com/felix-1991/e2e-web/blob/main/examples/README.md)。
+本页是 `e2e-web` 的完整配置与 API 参考手册。初次上手建议先看 [快速开始](/guide/quickstart)、[AI 语义模式](/guide/agent) 与 [混合与定位](/guide/locators)；可运行示例见 [examples/README.md](https://github.com/felix-1991/e2e-web/blob/main/examples/README.md)。
 
 ::: info 定位与运行要求
 `e2e-web` 面向浏览器中的网页与 Web 应用，要求 **Python >= 3.11** 和 **Playwright >= 1.51**。测试发现、编排与重试交由调用方使用 `pytest`、`unittest` 或自定义宿主管理。

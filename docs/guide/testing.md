@@ -1,10 +1,10 @@
-# 接入测试项目
+# 接入测试框架
 
-`e2e-web` 刻意不捆绑私有的测试运行器或用例调度器。你可以把它作为普通 Python 库，无缝接入 `pytest`、`pytest-playwright` 或标准库 `unittest`。
+`e2e-web` 不绑定私有测试运行器，可直接接入 `pytest`、`unittest` 或已有 `pytest-playwright` 项目。
 
-## 1. 在 pytest 中使用（推荐）
+## pytest
 
-最常见的实践是在 `conftest.py` 中用 `scope="session"` 共享同一个 `Web()` 浏览器进程，每个测试函数再创建独立的 `web.session(...)` 上下文——这样既启动快，又保证用例之间 Cookie 和存储完全隔离。
+在 `conftest.py` 用 `scope="session"` 共享浏览器宿主与模型执行器，每个测试函数分配独立 `web.session(...)`。同一套件里可以并存 **AI 混合用例** 与 **传统确定性用例**：
 
 ::: code-group
 
@@ -12,7 +12,7 @@
 from pathlib import Path
 import pytest
 
-from e2e_web import CacheConfig, Web
+from e2e_web import CacheConfig, DeepSeekExecutor, Web
 
 
 @pytest.fixture(scope="session")
@@ -21,12 +21,18 @@ def web():
         yield host
 
 
+@pytest.fixture(scope="session")
+def ai_model():
+    return DeepSeekExecutor()
+
+
 @pytest.fixture
-def e2e_session(web, request):
+def e2e_session(web, ai_model, request):
     evidence = Path(".e2e/evidence") / request.node.name
     with web.session(
         name=request.node.name,
         app_identity="my-app",
+        executor=ai_model,
         cache=CacheConfig(directory=".e2e/cache"),
         artifacts_dir=evidence,
         video="retain-on-failure",
@@ -34,102 +40,114 @@ def e2e_session(web, request):
         yield session
 ```
 
-```python [test_profile.py]
-def test_profile_form(e2e_session):
-    e2e_session.page.set_content('<label>Email <input type="email"></label>')
-    email = e2e_session.screen.get_by_label("Email")
-    email.fill("demo@example.test")
-    e2e_session.expect(email).to_have_value("demo@example.test")
+```python [test_checkout.py（AI + 工程混合）]
+def test_delivery_region(e2e_session):
+    e2e_session.goto("https://your-app.example/delivery")
+    e2e_session.agent.act(
+        "打开「配送设置」，将「配送区域」改为「{region}」并保存。",
+        {"region": "华南"},
+    )
+    e2e_session.expect(e2e_session.screen.get_by_text("配送区域：华南")).to_be_visible()
+```
+
+```python [test_profile.py（传统确定性）]
+def test_profile_form(web):
+    with web.session(name="profile-form", app_identity="my-app") as session:
+        session.page.set_content('<label>Email <input type="email"></label>')
+        email = session.screen.get_by_label("Email")
+        email.fill("demo@example.test")
+        session.expect(email).to_have_value("demo@example.test")
 ```
 
 :::
 
-运行测试：
-
-```bash
-python -m pytest -q test_profile.py
-```
-
-::: tip 并行运行测试（如 pytest-xdist）
-Playwright 同步对象绑定创建它的线程。使用多进程或多线程并行时，请确保每个 worker / 线程各自创建独立的 `Web()` 实例，不要跨线程共享同一个 `Web` 或 `WebSession`。
+::: tip 并行运行（如 pytest-xdist）
+Playwright 同步对象绑定创建它的线程，每个 worker / 线程需创建独立的 `Web()` 实例。
 :::
 
-## 2. 借用已有的 Playwright Page
+## 已有 Playwright 项目（`Web.attach`）
 
-如果项目已经在使用 `pytest-playwright` 并提供同步 `page` fixture，不需要重写基础设施。用 `Web.attach(page, ...)` 可以直接把 `e2e-web` 的定位、断言、Agent 和证据能力叠加到现有 `page` 上：
+已有 `pytest-playwright` 的同步 `page` fixture 时，无需重构基础设施，用 `Web.attach(page, ...)` 直接按需叠加 AI 或断言与证据能力：
 
-<!--@include: ../../README.md#attach-example-->
+::: code-group
+
+```python [给老用例叠加 AI 能力]
+from e2e_web import CacheConfig, DeepSeekExecutor, Web
+
+
+def test_legacy_checkout(page):
+    page.goto("https://your-app.example/cart")
+    page.get_by_role("button", name="应用默认地址").click()
+
+    with Web.attach(
+        page,
+        name="checkout-ai",
+        app_identity="shop",
+        executor=DeepSeekExecutor(),
+        cache=CacheConfig(directory=".e2e/cache"),
+        artifacts_dir=".e2e/evidence/checkout-ai",
+    ) as session:
+        session.agent.act("选择发票抬头为「个人」，勾选同意协议并提交订单")
+        session.agent.assert_("页面显示订单提交成功并给出订单编号")
+```
+
+```python [零模型模式]
+from e2e_web import Web
+
+
+def test_profile_form(page):
+    with Web.attach(page, name="profile", app_identity="profile-app") as session:
+        session.page.set_content('<label>Email <input type="email"></label>')
+        email = session.page.get_by_label("Email")
+        email.fill("demo@example.test")
+        session.expect(email).to_have_value("demo@example.test")
+```
+
+:::
 
 ::: info 生命周期边界
-`Web.attach()` 只借用 `page`：当 `with` 退出或调用 `session.close()` 时，SDK 只会清理自己注册的监听器并落盘证据，**不会关闭**调用方的 `Page`、`Context` 或 `Browser`。
+`Web.attach()` 只借用 `page`，退出时仅清理 SDK 自身监听器并落盘证据，不会关闭调用方的 `Page` / `Context` / `Browser`。
 :::
 
-## 3. 在 unittest 中使用
+## unittest
 
-在 `unittest.TestCase` 中，可以在 `setUpClass` / `tearDownClass` 管理浏览器宿主，在单个测试方法中用 `with self.web.session(...)` 隔离会话：
+不传 `executor` 时同样可直接写纯确定性测试：
 
 ```python
 import unittest
 
-from e2e_web import Web
+from e2e_web import CacheConfig, DeepSeekExecutor, Web
 
 
-class ProfileTest(unittest.TestCase):
+class DeliveryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.web = Web()
         cls.web.__enter__()
+        cls.model = DeepSeekExecutor()
 
     @classmethod
     def tearDownClass(cls):
         cls.web.close()
 
-    def test_fill_email(self):
-        with self.web.session(name="profile", app_identity="local-demo") as session:
-            session.page.set_content('<label>Email <input type="email"></label>')
-            email = session.screen.get_by_label("Email")
-            email.fill("demo@example.test")
-            session.expect(email).to_have_value("demo@example.test")
+    def test_update_region(self):
+        with self.web.session(
+            name="delivery-region",
+            app_identity="local-demo",
+            executor=self.model,
+            cache=CacheConfig(directory=".e2e/cache"),
+        ) as session:
+            session.goto("https://your-app.example/delivery")
+            session.agent.act("将配送区域改为「华南」并保存")
+            session.expect(session.screen.get_by_text("配送区域：华南")).to_be_visible()
 ```
 
-仓库还提供了可接入模型的完整 `unittest` 集成示例，配置好 `.env` 后可直接运行：
+也可直接运行仓库内置示例：`python -m pytest examples/pytest_example.py` 或 `python -m unittest examples.unittest_example`。
 
-```bash
-python -m unittest examples.unittest_example
-```
+## 工程技巧
 
-## 4. 工程化最佳实践
+- **复用登录态**：在 `scope="session"` fixture 中登录一次并返回 `session.save_state(expires_in=3600)`，后续会话传 `storage_state=auth_state`。
+- **自定义断言确认缓存**：`session.verify(lambda: assert_order_in_db(order_id), label="订单已落库")`。
+- **结合失败重试**：配合 `pytest-rerunfailures` 等插件时传入 `CacheConfig(directory=".e2e/cache", attempt=retry_count)`，重试时自动跳过刚失败的旧录制改由 AI 重跑。
 
-### 复用登录态，避免每个用例重复登录
-
-在 `scope="session"` 的 fixture 中登录一次并调用 `save_state()`，后续测试会话通过 `storage_state=auth_state` 直接处于已登录状态：
-
-```python
-@pytest.fixture(scope="session")
-def auth_state(web):
-    with web.session(name="login-setup", app_identity="my-app") as session:
-        session.goto("https://your-app.example/login")
-        # 完成登录...
-        return session.save_state(expires_in=3600)
-
-
-def test_orders(web, auth_state):
-    with web.session(name="orders", app_identity="my-app", storage_state=auth_state) as session:
-        session.goto("https://your-app.example/orders")
-        session.expect(session.screen.get_by_role("heading")).to_have_text("我的订单")
-```
-
-### 将既有断言接入缓存确认
-
-如果项目里已经有封装好的断言函数（普通 `assert` 或第三方断言库），可以用 `session.verify()` 包一层，让它们也能确认前置的 `agent.act()` 录制：
-
-```python
-session.agent.act("提交订单并等待成功提示")
-session.verify(lambda: assert_order_created_in_db(order_id), label="订单已落库")
-```
-
-### 结合失败重试（如 pytest-rerunfailures）
-
-用例重试时，通过 `CacheConfig(attempt=retry_count)` 告知 SDK 这是第几次重试：当 `attempt > 0` 时，SDK 会跳过刚刚失败的旧录制，由模型直接重新操作，避免机械重复同一次失败。
-
-更多可运行的完整项目示例，请参考仓库中的 [examples/README.md](https://github.com/felix-1991/e2e-web/blob/main/examples/README.md)。
+更多完整示例见 [examples/README.md](https://github.com/felix-1991/e2e-web/blob/main/examples/README.md)。

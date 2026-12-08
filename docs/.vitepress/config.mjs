@@ -5,7 +5,7 @@ const repository = 'https://github.com/felix-1991/e2e-web'
 export default defineConfig({
   lang: 'zh-CN',
   title: 'e2e-web',
-  description: '精准定位与自然语言并行的 Python Playwright 同步网页自动化 SDK',
+  description: 'AI 语义驱动与工程化 Playwright 融合的 Python 网页自动化 SDK',
   cleanUrls: true,
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
@@ -16,47 +16,50 @@ export default defineConfig({
     nav: [
       { text: '快速开始', link: '/guide/quickstart', activeMatch: '^/guide/quickstart' },
       {
-        text: '使用指南',
+        text: '指南',
         activeMatch: '^/guide/(?!quickstart)',
         items: [
-          { text: '定位器与确定性断言', link: '/guide/locators' },
-          { text: '用自然语言操作页面', link: '/guide/agent' },
-          { text: '缓存、证据与隐私', link: '/guide/caching' },
-          { text: '接入测试项目', link: '/guide/testing' },
-          { text: '常见问题与排错', link: '/guide/troubleshooting' },
+          { text: 'AI 语义模式', link: '/guide/agent' },
+          { text: '混合与定位', link: '/guide/locators' },
+          { text: '缓存与隐私', link: '/guide/caching' },
+          { text: '接入测试框架', link: '/guide/testing' },
+          { text: '排错指南', link: '/guide/troubleshooting' },
         ],
       },
       { text: 'SDK 参考', link: '/usage', activeMatch: '^/usage' },
       {
         text: 'v0.3.0',
         items: [
-          { text: '可运行示例集', link: `${repository}/blob/main/examples/README.md` },
-          { text: '能力对照 (ALIGNMENT)', link: `${repository}/blob/main/ALIGNMENT.md` },
-          { text: 'GitHub 仓库', link: repository },
+          { text: '可运行示例', link: `${repository}/blob/main/examples/README.md` },
+          { text: '能力对照', link: `${repository}/blob/main/ALIGNMENT.md` },
+          { text: 'GitHub', link: repository },
         ],
       },
     ],
     sidebar: [
       {
-        text: '入门上手',
+        text: '入门',
+        collapsed: false,
         items: [
-          { text: '安装并运行首个用例', link: '/guide/quickstart' },
-          { text: '定位器与确定性断言', link: '/guide/locators' },
+          { text: '快速开始', link: '/guide/quickstart' },
+          { text: 'AI 语义模式', link: '/guide/agent' },
+          { text: '混合与定位', link: '/guide/locators' },
         ],
       },
       {
-        text: 'AI Agent 与工程实践',
+        text: '工程实践',
+        collapsed: false,
         items: [
-          { text: '用自然语言操作页面', link: '/guide/agent' },
-          { text: '缓存、证据与隐私', link: '/guide/caching' },
-          { text: '接入测试项目', link: '/guide/testing' },
-          { text: '常见问题与排错', link: '/guide/troubleshooting' },
+          { text: '缓存与隐私', link: '/guide/caching' },
+          { text: '接入测试框架', link: '/guide/testing' },
+          { text: '排错指南', link: '/guide/troubleshooting' },
         ],
       },
       {
-        text: 'API 与进阶参考',
+        text: '参考',
+        collapsed: false,
         items: [
-          { text: 'SDK 使用参考', link: '/usage' },
+          { text: 'SDK 参考', link: '/usage' },
         ],
       },
     ],
@@ -77,7 +80,7 @@ export default defineConfig({
       level: [2, 3],
       label: '本页目录',
     },
-    sidebarMenuLabel: '文档导航',
+    sidebarMenuLabel: '目录',
     returnToTopLabel: '返回顶部',
     darkModeSwitchLabel: '外观',
     lightModeSwitchTitle: '切换到浅色模式',
@@ -87,8 +90,8 @@ export default defineConfig({
       next: '下一篇',
     },
     footer: {
-      message: '基于 Python Playwright 的同步网页自动化与 Agent SDK',
-      copyright: 'e2e-web · 适用于 Python 脚本、pytest 与 unittest',
+      message: '基于 Python Playwright 的 AI 语义自动化与工程化同步 SDK',
+      copyright: 'e2e-web',
     },
     socialLinks: [{ icon: 'github', link: repository }],
   },
