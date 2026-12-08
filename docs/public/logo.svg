@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0891B2"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="42" y1="48" x2="94" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#A5F3FC"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="22" y="26" width="84" height="76" rx="12" fill="#0F172A" fill-opacity="0.28" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2.5"/>
+  <line x1="22" y1="44" x2="106" y2="44" stroke="#FFFFFF" stroke-opacity="0.3" stroke-width="2.5"/>
+  <circle cx="34" cy="35" r="3" fill="#FCA5A5"/>
+  <circle cx="44" cy="35" r="3" fill="#FDE68A"/>
+  <circle cx="54" cy="35" r="3" fill="#86EFAC"/>
+  <path d="M38 66L50 78L72 56" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M84 56L87.5 64.5L96 68L87.5 71.5L84 80L80.5 71.5L72 68L80.5 64.5L84 56Z" fill="url(#accent)"/>
+  <rect x="38" y="86" width="32" height="5" rx="2.5" fill="#FFFFFF" fill-opacity="0.72"/>
+</svg>

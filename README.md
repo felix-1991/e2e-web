@@ -1,26 +1,35 @@
 # e2e-web
 
-e2e-web 是基于 Python Playwright 的同步网页自动化 SDK。你可以直接用定位器填写表单、点击按钮和断言，也可以接入模型，用自然语言操作页面、等待状态或提取结构化数据。SDK 可在 Python 脚本、pytest 和 unittest 中使用。
+e2e-web 是基于 Python Playwright 的同步网页自动化 SDK。你可以用定位器操作页面、断言结果，也可以接入模型，用自然语言执行任务和提取数据。适用于 Python 脚本、pytest 和 unittest。
+
+[快速开始](docs/guide/quickstart.md) · [模型配置](docs/guide/agent.md) · [接入测试项目](docs/guide/testing.md) · [常见问题](docs/guide/troubleshooting.md) · [SDK 使用参考](docs/usage.md)
 
 ## 快速开始
 
-需要 Python 3.11 或更新版本、Playwright 1.51 或更新版本（随 SDK 自动安装），以及 uv。[uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)
+需要 Python 3.11 或更新版本和 Playwright 1.51 或更新版本。安装 SDK 时会自动安装兼容的 Playwright。发行包名称为 `e2e-web`，Python 导入名称为 `e2e_web`。
 
-以 `e2e-web` 为名的发行包在 PyPI 上架后，可在新建的工作目录运行以下命令。现有源码副本可进入「运行仓库示例」按源码安装。
+### 从源码安装
+
+<!-- #region install-from-source -->
+先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，再运行以下命令。
 
 ```bash
+git clone https://github.com/felix-1991/e2e-web.git
+cd e2e-web
 uv venv --python '>=3.11'
 source .venv/bin/activate
-uv pip install e2e-web
+uv pip install -e '.[test]'
 python -m playwright install chromium
 ```
+<!-- #endregion install-from-source -->
 
-Windows PowerShell 使用 `.\.venv\Scripts\Activate.ps1` 激活虚拟环境。发行包名称为 `e2e-web`，Python 导入名称为 `e2e_web`。
+Windows PowerShell 使用 `.\.venv\Scripts\Activate.ps1` 激活虚拟环境。
 
 ### 运行第一个浏览器操作
 
-把以下代码保存为 `quickstart.py`。它在本地 HTML 中填写姓名并断言输入值，运行时无需模型、API Key 或外部网站。
+把以下代码保存为 `quickstart.py`。示例在本地表单里填写姓名并验证输入值，无需模型、API Key 或外部网站。
 
+<!-- #region quickstart-example -->
 ```python
 from e2e_web import Web
 
@@ -32,26 +41,33 @@ with Web() as web, web.session(name="quickstart", app_identity="local-demo") as 
 
 print("浏览器操作通过")
 ```
+<!-- #endregion quickstart-example -->
 
-运行 `python quickstart.py`，终端会输出「浏览器操作通过」。想看浏览器操作过程，可以把 `Web()` 改为 `Web(headless=False)`。
+运行 `python quickstart.py`，终端会输出「浏览器操作通过」。把 `Web()` 改为 `Web(headless=False)` 可以看到浏览器里的操作。
 
-接入自己的站点时，把 `set_content()` 换成 `session.page.goto("https://your-app.example")`，再用页面上的标签、角色或测试 ID 定位控件。每次 `web.session()` 都会创建一个独立的浏览器上下文，退出 `with` 时自动清理。
+接入自己的站点时，把 `set_content()` 换成 `session.page.goto("https://your-app.example")`，再按页面上的标签、角色或测试 ID 定位控件。[完整上手指南](docs/guide/quickstart.md)
 
 ## 用自然语言操作页面
 
-下面的示例在一个有站内搜索功能的页面上搜索「分布式系统」，等待并验证搜索结果，然后提取标题和链接。
+可以先用 DeepSeek 运行内置表单。参考模板填写 `.env` 中的 `DEEPSEEK_API_KEY` 和 `DEEPSEEK_MODEL`，在仓库根目录执行 `python examples/deepseek_example.py`。[配置模板](examples/deepseek.env.example)
 
-在运行脚本的目录新建 `.env`，填入你的服务商提供的完整 Chat Completions 地址、模型 ID 和 API Key。把 `APP_URL` 改成你自己的搜索页地址。[配置模板](.env.example)
+<details>
+<summary>查看兼容 Chat Completions 的站内搜索示例</summary>
 
+在运行脚本的目录创建 `.env`，填入完整 Chat Completions 地址、模型 ID 和 API Key，并将 `APP_URL` 改为自己的站内搜索页。
+
+<!-- #region agent-environment -->
 ```dotenv
 APP_URL=https://your-app.example/search
 E2E_MODEL_ENDPOINT=https://api.openai.com/v1/chat/completions
 E2E_MODEL=your-model-id
 E2E_MODEL_API_KEY=your-api-key
 ```
+<!-- #endregion agent-environment -->
 
-把以下代码保存为 `search.py`，在同一目录运行 `python search.py`。成功时会打印一个列表，每项包含 `title` 和 `url`。
+将以下代码保存为 `search.py`，在同一目录执行 `python search.py`。搜索结果会打印到终端，操作记录写入 `.e2e/evidence/search/steps.json`。
 
+<!-- #region agent-search-example -->
 ```python
 import os
 
@@ -84,50 +100,17 @@ with Web() as web, web.session(
 
 print(result)
 ```
+<!-- #endregion agent-search-example -->
 
-| 需求 | 接口 |
-| --- | --- |
-| 用定位器操作控件，精确核对值、文本或视觉基线 | `session.screen`、`session.expect()`、`session.expect_soft()`、`session.expect_poll()` |
-| 用自然语言描述操作和完成条件 | `session.agent.act()` |
-| 等待异步加载，判断页面是否符合预期 | `session.agent.wait_for()`、`session.agent.assert_()` |
-| 提取文本，或用 JSON Schema / Pydantic 模型提取结构化数据 | `session.agent.extract()` |
+</details>
 
-SDK 的超时单位为秒，原生 Playwright 方法的超时单位为毫秒。示例在会话结束时把步骤记录写到 `.e2e/evidence/search/steps.json`。
-
-使用 DeepSeek 时，在 `.env` 设置 `DEEPSEEK_API_KEY` 和服务商提供的 `DEEPSEEK_MODEL`。在 Python 示例中导入 `DeepSeekExecutor`，并设置 `model = DeepSeekExecutor()`。[DeepSeek 配置与视觉选项](docs/usage.md#deepseek-模型配置)
-
-## 运行仓库示例
-
-想先用内置演示页面体验模型操作，或要运行 pytest / unittest 示例，可以克隆仓库并安装可编辑版本。
-
-```bash
-git clone https://github.com/felix-1991/e2e-web.git
-cd e2e-web
-uv venv --python '>=3.11'
-source .venv/bin/activate
-uv pip install -e '.[test]'
-python -m playwright install chromium
-```
-
-在仓库根目录运行以下命令，再编辑 `.env`，填入 `DEEPSEEK_API_KEY` 和实际可用的 `DEEPSEEK_MODEL`。如果已有 `.env`，直接补充配置即可。
-
-```bash
-cp -n examples/deepseek.env.example .env
-```
-
-| 想试的功能 | 运行命令 |
-| --- | --- |
-| 用模型填写内置表单并验证保存结果 | `python examples/deepseek_example.py` |
-| 用中文指令修改配送设置 | `python examples/semantic_web_example.py` |
-| 在 pytest 中运行同类任务 | `python -m pytest examples/pytest_example.py` |
-| 在 unittest 中运行同类任务 | `python -m unittest examples.unittest_example` |
-
-示例指南介绍兼容接口配置、如何传入自己的站点和任务，以及如何运行公开站点示例。[完整示例指南](examples/README.md)
+配置兼容服务、使用 DeepSeek 或了解各个 Agent 方法的用途，见 [用自然语言操作页面](docs/guide/agent.md)。
 
 ## 接入现有 Playwright 页面
 
-已有同步 Playwright `Page` 时，可以用 `Web.attach()` 借用它。以下代码可放在使用 `pytest-playwright` 的测试中，`page` 由该插件提供。
+`Web.attach()` 可以借用已有的同步 Playwright Page。以下测试中的 `page` 由 `pytest-playwright` 提供。原有 Page、Context 和 Browser 仍由调用方管理。
 
+<!-- #region attach-example -->
 ```python
 from e2e_web import Web
 
@@ -139,30 +122,34 @@ def test_profile_form(page):
         email.fill("demo@example.test")
         session.expect(email).to_have_value("demo@example.test")
 ```
+<!-- #endregion attach-example -->
 
-原有 Page、Context 和 Browser 仍由调用方管理。需要自然语言操作时，给 `Web.attach()` 传入 `executor=ChatCompletionsExecutor()`。
+更多 pytest fixture 和 unittest 用法见 [接入测试项目](docs/guide/testing.md)。仓库还提供可运行的模型用例。[完整示例指南](examples/README.md)
 
-## 常见问题
+## 本地预览帮助文档
 
-| 遇到的问题 | 检查项 |
-| --- | --- |
-| Chromium 找不到或无法启动 | 在当前虚拟环境重新运行 `python -m playwright install chromium`。Linux 缺少系统依赖时可运行 `python -m playwright install --with-deps chromium`。 |
-| `No module named e2e_web` | 激活安装 SDK 时使用的虚拟环境，再运行脚本。 |
-| 找不到模型配置 | 从存放 `.env` 的目录启动脚本。使用兼容接口时，确认 `E2E_MODEL_ENDPOINT` 包含完整的 `/chat/completions` 路径。 |
+安装 Node.js 22 或更新版本，在仓库根目录运行以下命令，再打开终端打印的本地地址。
+
+```bash
+npm ci
+npm run docs:dev
+```
+
+用 `npm run docs:build` 生成静态站点到 `docs/.vitepress/dist/`，用 `npm run docs:preview` 本地预览构建产物。
 
 ## 参考资料
 
-- 浏览器和模型配置、确定性断言与路由、Agent 接口、视觉、录屏、缓存、托管 CDP 与错误处理。[使用参考](docs/usage.md)
-- 上游能力对照和 executor 请求与响应协议。[Web 能力对照](ALIGNMENT.md)
-- SDK 基于 Python Playwright 实现，并参考了上游 `@e2e-dev/web` 的浏览器与 Agent 语义。[上游 e2e 项目](https://github.com/e2e-inc/e2e)
+- 浏览器和模型配置、定位器与断言、视觉、缓存、录屏、CDP 和错误码。[SDK 使用参考](docs/usage.md)
+- 上游能力对照及 executor 请求和响应协议。[Web 能力对照](ALIGNMENT.md)
+- SDK 参考了上游 `@e2e-dev/web` 的浏览器与 Agent 语义。[上游 e2e 项目](https://github.com/e2e-inc/e2e)
 
 ## 运行项目测试
 
-在已按「运行仓库示例」安装测试依赖的环境中执行。
+在已从源码安装测试依赖的环境中执行。
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q
-E2E_WEB_BROWSER_TESTS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q
+python -m pytest -q -m "not browser"
+E2E_WEB_BROWSER_TESTS=1 python -m pytest -q
 ```
 
-第二条命令启用 Chromium 集成测试，其中包括本页的快速开始和自然语言搜索示例。搜索示例测试使用本地模拟模型服务。
+第二条命令启用 Chromium 集成测试，覆盖本页的表单和站内搜索示例。搜索示例测试使用本地模拟模型服务。

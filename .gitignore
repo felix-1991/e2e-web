@@ -21,3 +21,9 @@ dist/
 *.env.*
 !*.env.example
 !*.env.*.example
+
+# VitePress dependencies, build output, and Vercel local metadata
+/node_modules/
+/docs/.vitepress/cache/
+/docs/.vitepress/dist/
+/.vercel/
