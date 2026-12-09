@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, overload
+from typing import Any, TypeVar, overload
+
+from pydantic import TypeAdapter
 
 from ._utils import Deadline
 from .agent_act import run_act
@@ -62,6 +65,8 @@ from .errors import E2EError, StepTimeout
 from .explore import run_explore
 from .explore_state import DEFAULT_EXPLORE_TIMEOUT, DEFAULT_MAX_STEPS, ExploreResult
 from .types import ActResult, VisionMode
+
+_ExtractT = TypeVar("_ExtractT")
 
 
 class Agent(AgentObserveMixin):
@@ -347,8 +352,9 @@ class Agent(AgentObserveMixin):
     def extract(
         self,
         instruction: str,
-        *,
         schema: None = None,
+        *,
+        params: dict[str, Any] | None = None,
         timeout: float | None = None,
         vision: VisionMode | None = None,
     ) -> str: ...
@@ -357,8 +363,42 @@ class Agent(AgentObserveMixin):
     def extract(
         self,
         instruction: str,
+        schema: type[_ExtractT],
         *,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        vision: VisionMode | None = None,
+    ) -> _ExtractT: ...
+
+    @overload
+    def extract(
+        self,
+        instruction: str,
+        schema: TypeAdapter[_ExtractT],
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        vision: VisionMode | None = None,
+    ) -> _ExtractT: ...
+
+    @overload
+    def extract(
+        self,
+        instruction: str,
+        schema: Mapping[str, Any] | bool,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        vision: VisionMode | None = None,
+    ) -> Any: ...
+
+    @overload
+    def extract(
+        self,
+        instruction: str,
         schema: Any,
+        *,
+        params: dict[str, Any] | None = None,
         timeout: float | None = None,
         vision: VisionMode | None = None,
     ) -> Any: ...
@@ -366,13 +406,14 @@ class Agent(AgentObserveMixin):
     def extract(
         self,
         instruction: str,
-        *,
         schema: Any = None,
+        *,
+        params: dict[str, Any] | None = None,
         timeout: float | None = None,
         vision: VisionMode | None = None,
     ) -> Any:
-        """Extract text by default, or validate an explicit schema, with at most one repair."""
-        return run_extract(self, instruction, schema=schema, timeout=timeout, vision=vision)
+        """Extract text by default, or validate a Python type / JSON Schema, with at most one repair."""
+        return run_extract(self, instruction, schema, params=params, timeout=timeout, vision=vision)
 
     def explore(
         self,

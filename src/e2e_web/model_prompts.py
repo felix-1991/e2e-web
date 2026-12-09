@@ -183,7 +183,17 @@ def _schema_envelope(shape: dict[str, Any]) -> dict[str, Any]:
         definitions[def_key] = defs_map
         value_schema: dict[str, Any] = {"anyOf": [{"$ref": f"#/{def_key}/extractValue"}, {"type": "null"}]}
     else:
-        value_schema = {"anyOf": [retargeted, {"type": "null"}]} if retargeted else {}
+        if not retargeted:
+            value_schema = {}
+        elif (
+            isinstance(retargeted, dict)
+            and isinstance(retargeted.get("anyOf"), list)
+            and {"type": "null"} in retargeted["anyOf"]
+            and set(retargeted) <= {"anyOf", "description"}
+        ):
+            value_schema = retargeted
+        else:
+            value_schema = {"anyOf": [retargeted, {"type": "null"}]}
     return {
         "type": "object",
         "properties": {

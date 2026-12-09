@@ -2,13 +2,13 @@
 
 `e2e-web` 是基于 Python Playwright 的**同步网页自动化与 AI Agent SDK**。它把**大模型自然语言驱动**与**确定性 Playwright 定位断言**融合在同一个会话中：既能用自然语言描述复杂交互、验证语义预期和提取结构化数据，也能通过语义锚点缓存自动回放降低 CI 成本与波动，并无缝接入 Python 脚本、`pytest` 和 `unittest`。
 
-[快速开始](docs/guide/quickstart.md) · [定位与断言](docs/guide/locators.md) · [AI Agent 与模型](docs/guide/agent.md) · [缓存、证据与隐私](docs/guide/caching.md) · [接入测试项目](docs/guide/testing.md) · [常见问题](docs/guide/troubleshooting.md) · [SDK 使用参考](docs/usage.md)
+[快速开始](docs/guide/quickstart.md) · [AI 语义模式](docs/guide/agent.md) · [定位与页面控制](docs/guide/locators.md) · [断言与等待](docs/guide/assertions.md) · [结构化提取](docs/guide/extraction.md) · [缓存、证据与隐私](docs/guide/caching.md) · [接入测试项目](docs/guide/testing.md) · [常见问题](docs/guide/troubleshooting.md) · [SDK 使用参考](docs/usage.md)
 
 ## 核心能力
 
 | 能力维度 | 说明 |
 | --- | --- |
-| **自然语言 AI Agent** | 提供 `act()`、`act_once()`、`wait_for()`、`assert_()`（含 `explore=True` 自动滚动探索断言）和 `extract()`（支持 JSON Schema / Pydantic v2 结构化提取）。 |
+| **自然语言 AI Agent** | 提供 `act()`、`act_once()`、`wait_for()`、`assert_()`（含 `explore=True` 自动滚动探索断言）和 `extract()`（支持任意 Python 类型、`@dataclass`、`TypedDict`、Pydantic v2 及 JSON Schema 结构化提取）。 |
 | **语义树优先 + 按需视觉** | 默认向模型发送结构化页面语义树与多轮增量差异（`changes`），纯文本模型即可低成本驱动页面；复杂图形/图标场景可开启 `vision=True` 或 `vision="on_demand"` 与坐标交互。 |
 | **多模型与原生工具调用** | 内置 `DeepSeekExecutor`、`ChatCompletionsExecutor`（兼容 OpenAI 及各类网关，支持 `native_tools=True`、Prompt Caching 与费用估算），也可用 `FunctionExecutor` 接入自定义 Python 模型 SDK，支持 `judge=` 独立判断模型。 |
 | **录制缓存与自愈回放** | 经断言确认的 `act` 自动保存为语义锚点缓存；CI 启用只读或 `strict=True` 高速回放，页面微调时普通模式自动交接模型续跑并刷新录制。 |
@@ -54,7 +54,7 @@ print("浏览器操作通过")
 ```
 <!-- #endregion quickstart-example -->
 
-运行 `python quickstart.py`，终端会输出「浏览器操作通过」。把 `Web()` 改为 `Web(headless=False)` 可观察浏览器中的实时操作；更多定位与断言用法见 [快速开始](docs/guide/quickstart.md) 和 [定位器与确定性断言](docs/guide/locators.md)。
+运行 `python quickstart.py`，终端会输出「浏览器操作通过」。把 `Web()` 改为 `Web(headless=False)` 可观察浏览器中的实时操作；更多用法见 [快速开始](docs/guide/quickstart.md)、[定位与页面控制](docs/guide/locators.md) 和 [断言与等待](docs/guide/assertions.md)。
 
 ## 用自然语言操作页面
 
@@ -76,20 +76,21 @@ E2E_MODEL_API_KEY=your-api-key
 <!-- #region agent-search-example -->
 ```python
 import os
+from typing import Annotated
 
+from pydantic import Field
+from typing_extensions import TypedDict
 from e2e_web import CacheConfig, ChatCompletionsExecutor, Web
+
+
+class SearchResult(TypedDict):
+    title: str
+    url: str
+
 
 model = ChatCompletionsExecutor()
 search_params = {"query": "分布式系统"}
-result_schema = {
-    "type": "array",
-    "maxItems": 3,
-    "items": {
-        "type": "object",
-        "properties": {"title": {"type": "string"}, "url": {"type": "string"}},
-        "required": ["title", "url"],
-    },
-}
+TopResults = Annotated[list[SearchResult], Field(max_length=3)]
 
 with Web() as web, web.session(
     name="search",
@@ -102,7 +103,7 @@ with Web() as web, web.session(
     session.agent.act("在站内搜索框输入 {query} 并提交搜索，直到打开搜索结果页。", search_params)
     session.agent.wait_for("结果列表加载完成", timeout=15, interval=1)
     session.agent.assert_("搜索结果列表至少显示一条与 {query} 相关的结果。", search_params)
-    result = session.agent.extract("提取前三条结果", schema=result_schema)
+    result = session.agent.extract("提取前三条结果", TopResults)
 
 print(result)
 ```
@@ -116,13 +117,13 @@ print(result)
 | 单步操作立即返回 | `session.agent.act_once()` | 执行一个动作后返回，适合紧接 `session.expect()` 做精确验证 |
 | 异步状态等待 | `session.agent.wait_for()` | 静止页面仅本地观察，发生变化时才调用模型，节省 Token |
 | 自然语言语义断言 | `session.agent.assert_()` | 判断页面是否符合预期；传 `explore=True` 可自动滚动长页面取证 |
-| 结构化数据提取 | `session.agent.extract()` | 返回文本、JSON Schema 或 Pydantic v2 模型校验后的结构化数据 |
+| 结构化数据提取 | `session.agent.extract()` | 默认返回 `str`，支持原生类型、`@dataclass`、`TypedDict`、Pydantic v2 与 JSON Schema |
 
 - **快速用 DeepSeek 体验**：复制模板 `cp -n examples/deepseek.env.example .env`，填入 `DEEPSEEK_API_KEY` 与 `DEEPSEEK_MODEL`，运行 `python examples/deepseek_example.py` 即可跑通内置表单。[DeepSeek 配置模板](examples/deepseek.env.example)
 - **按需视觉与坐标操作**：支持图像的模型可配置 `E2E_VISION=true` 或单次传入 `vision="on_demand"`（语义不足时模型按需申请截图并使用坐标动作）。
 - **敏感值与动态参数**：密码与令牌使用 `Secret("password", value, purpose="password")` 传入（模型不可见明文），每次运行不同的随机业务数据使用 `Unique(value)` 包装以复用同一录制。
 
-更多模型接入、提示词经验、缓存自愈与 CI 策略，请查看 [用自然语言操作页面](docs/guide/agent.md) 与 [缓存、证据与隐私](docs/guide/caching.md)。
+更多模型接入、提示词经验、结构化提取、断言与缓存策略，请查看 [AI 语义模式](docs/guide/agent.md)、[断言与等待](docs/guide/assertions.md)、[结构化提取](docs/guide/extraction.md) 与 [缓存、证据与隐私](docs/guide/caching.md)。
 
 ## 接入现有 Playwright 页面
 

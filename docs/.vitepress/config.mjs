@@ -20,7 +20,9 @@ export default defineConfig({
         activeMatch: '^/guide/(?!quickstart)',
         items: [
           { text: 'AI 语义模式', link: '/guide/agent' },
-          { text: '混合与定位', link: '/guide/locators' },
+          { text: '定位与页面控制', link: '/guide/locators' },
+          { text: '断言与等待', link: '/guide/assertions' },
+          { text: '结构化提取', link: '/guide/extraction' },
           { text: '缓存与隐私', link: '/guide/caching' },
           { text: '接入测试框架', link: '/guide/testing' },
           { text: '排错指南', link: '/guide/troubleshooting' },
@@ -43,7 +45,15 @@ export default defineConfig({
         items: [
           { text: '快速开始', link: '/guide/quickstart' },
           { text: 'AI 语义模式', link: '/guide/agent' },
-          { text: '混合与定位', link: '/guide/locators' },
+        ],
+      },
+      {
+        text: '核心能力',
+        collapsed: false,
+        items: [
+          { text: '定位与页面控制', link: '/guide/locators' },
+          { text: '断言与等待', link: '/guide/assertions' },
+          { text: '结构化提取', link: '/guide/extraction' },
         ],
       },
       {

@@ -1,6 +1,6 @@
 # e2e-web 使用参考
 
-本页是 `e2e-web` 的完整配置与 API 参考手册。初次上手建议先看 [快速开始](/guide/quickstart)、[AI 语义模式](/guide/agent) 与 [混合与定位](/guide/locators)；可运行示例见 [examples/README.md](https://github.com/felix-1991/e2e-web/blob/main/examples/README.md)。
+本页是 `e2e-web` 的完整配置与 API 参考手册。初次上手建议先看 [快速开始](/guide/quickstart)、[AI 语义模式](/guide/agent)、[定位与页面控制](/guide/locators)、[断言与等待](/guide/assertions) 与 [结构化提取](/guide/extraction)；可运行示例见 [examples/README.md](https://github.com/felix-1991/e2e-web/blob/main/examples/README.md)。
 
 ::: info 定位与运行要求
 `e2e-web` 面向浏览器中的网页与 Web 应用，要求 **Python >= 3.11** 和 **Playwright >= 1.51**。测试发现、编排与重试交由调用方使用 `pytest`、`unittest` 或自定义宿主管理。
@@ -211,8 +211,10 @@ SDK 无法识别外部普通 Python `assert`。原生 `session.page` 调用不�
   - 执行实时语义断言；模型输出格式不符时至多请求修复一次。探索模式可额外指定 `max_actions` / `max_model_calls`。
 - **`wait_for(instruction, params=None, timeout=None, interval=1, max_model_calls=None, vision=None)`**
   - 轮询实时判断：先判断一次，静止页面只在本地观察，首次变化时立即判断，持续变化时按 `interval` 节流；开启视觉时同时比较截图。
-- **`extract(instruction, schema=None, timeout=None, vision=None)`**
-  - 默认返回字符串；传 JSON Schema 或 Pydantic v2 模型类时自动校验（失败至多修复一次）。`extract` 不确认缓存录制。
+- **`extract(instruction, schema=None, *, params=None, timeout=None, vision=None)`**
+  - 默认返回 `str`；第二参数（可位置或关键字传入）支持原生标量（`int`/`float`/`bool`/`Decimal`/`date`/`UUID`）、泛型容器（`list[T]`/`dict[K, V]`/`tuple[...]`）、`Literal`/`Enum`、`@dataclass`、`TypedDict`、Pydantic v2 `BaseModel`、`Annotated[T, Field(...)]`、`TypeAdapter`，并继续兼容字典和布尔值形式的 JSON Schema。
+  - 顶层类型为可选（如 `str | None`、`OrderSummary | None`）时，页面缺失目标信息直接返回 `None`；非可选类型缺失时抛出 `AssertionFailed("ASSERTION_INCONCLUSIVE")`。
+  - 支持 `params` 模板参数与脱敏投影；校验失败至多自动修复一次。`extract` 不确认缓存录制。
 
 ### 执行器与协议约束
 

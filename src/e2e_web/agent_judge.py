@@ -8,8 +8,6 @@ import tempfile
 import time
 from typing import Any
 
-from jsonschema import Draft202012Validator, ValidationError
-
 from ._utils import canonical, collect_param_refs, digest, positive, truncate_utf8
 from .agent_support import (
     MAX_ACTION_FAILURES,
@@ -17,11 +15,11 @@ from .agent_support import (
     LoopGuard,
     _CLOCK,
     mask_clock,
-    schema_shape,
     validate_instruction,
 )
 from .browser import BrowserEngine
 from .errors import AssertionFailed, E2EError, StepTimeout
+from .extract_schema import ExtractValidationError, compile_extract_schema
 from .step_executor import StepExecutor, execute_step_callback, executor_step, is_step_executor
 from .types import VisionMode
 
@@ -410,29 +408,26 @@ def run_wait_for(
 def run_extract(
     agent: Any,
     instruction: str,
-    *,
     schema: Any = None,
+    *,
+    params: dict[str, Any] | None = None,
     timeout: float | None = None,
     vision: VisionMode | None = None,
 ) -> Any:
     s = agent._s
     instruction = validate_instruction(instruction, "extract")
-    if schema is None:
-        schema = {"type": "string"}
-    model_type = schema if hasattr(schema, "model_json_schema") and hasattr(schema, "model_validate") else None
-    document = schema.model_json_schema() if model_type else schema
-    Draft202012Validator.check_schema(document)
-    validator = Draft202012Validator(document)
-    required_fields = document.get("required") if isinstance(document, dict) else None
+    compiled = compile_extract_schema(schema)
+    projected, _ = agent._params(params)
     step_timeout = timeout if timeout is not None else s.config.judgment_timeout
     with s._step("extract", instruction, step_timeout) as (row, deadline):
         repair = None
         for attempt in range(2):
             result = agent._ask(
-                "extract", instruction, {}, row, deadline, min(2, s.config.max_model_calls),
-                schema=schema_shape(document), repair=repair, vision=vision,
+                "extract", instruction, projected, row, deadline, min(2, s.config.max_model_calls),
+                schema=compiled.wire_schema, repair=repair, vision=vision,
             )
             extra_keys = set(result) - {"found", "value", "missing"}
+            required_fields = compiled.required_fields
             if extra_keys:
                 issue = f"unexpected envelope keys: {', '.join(sorted(extra_keys))}"
                 rejected = truncate_utf8(canonical(result), 600)
@@ -441,6 +436,9 @@ def run_extract(
                 rejected = truncate_utf8(canonical(result), 600)
             elif result.get("found") is False:
                 missing = truncate_utf8(str(result.get("missing") or "requested data is not visible on the page"), 8192)
+                if compiled.allows_none():
+                    row.explanation = missing[:1000]
+                    return None
                 effective_vision = s._vision if vision is None else vision
                 hint = (
                     " (enable vision=True to inspect visual state)"
@@ -453,16 +451,15 @@ def run_extract(
                 rejected = truncate_utf8(canonical(result), 600)
             else:
                 try:
-                    validator.validate(result["value"])
-                    return model_type.model_validate(result["value"]) if model_type else result["value"]
-                except (ValidationError, ValueError) as exc:
-                    issue = getattr(exc, "message", str(exc))[:300]
-                    if isinstance(exc, ValidationError) and isinstance(exc.schema, dict) and exc.schema.get("required"):
-                        required_fields = exc.schema["required"]
+                    return compiled.validate(result["value"])
+                except ExtractValidationError as exc:
+                    issue = exc.issue
+                    if exc.required_fields:
+                        required_fields = exc.required_fields
                     rejected = truncate_utf8(canonical(result["value"]), 600)
             if attempt == 1:
                 break
-            req_note = f" Required fields: {required_fields}." if required_fields else ""
+            req_note = f" Required fields: {list(required_fields)}." if required_fields else ""
             repair = (
                 f"Previous extraction failed schema validation ({issue}). Rejected value: {rejected}."
                 f'{req_note} Return {{"value": ...}} matching schema, or {{"found":false,"missing":"..."}} if absent.'

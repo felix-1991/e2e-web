@@ -29,7 +29,7 @@ features:
     title: AI + 工程自由混合
     details: 同一会话内混用自然语言与 session.screen / session.expect / 原生 session.page，完全沿用既有 Playwright 习惯。
     link: /guide/locators
-    linkText: 混合与定位
+    linkText: 定位与页面控制
   - icon: ⚡
     title: 语义缓存与自愈回放
     details: 断言确认后的 AI 动作自动沉淀为语义锚点缓存，CI 零决策高速回放，页面微调时本地自动自愈。
@@ -128,8 +128,8 @@ with Web() as web, web.session(name="profile", app_identity="my-app") as session
     </a>
     <a class="home-path-card" href="/guide/locators">
       <span class="home-path-step">03</span>
-      <h3>混合与定位</h3>
-      <p>AI 与确定性代码分工、传统定位断言及页面控制。</p>
+      <h3>定位、断言与提取</h3>
+      <p>确定性定位、语义与工程断言、Python 类型结构化提取。</p>
       <span class="home-path-link">查看 →</span>
     </a>
     <a class="home-path-card" href="/guide/caching">

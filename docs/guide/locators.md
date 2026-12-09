@@ -1,6 +1,6 @@
-# 混合与定位
+# 定位与页面控制
 
-`e2e-web` 允许在同一个 `session` 中混用 **AI 语义模式** 与 **传统确定性代码**，也支持零模型依赖地沿用 Playwright 写法。
+`e2e-web` 允许在同一个 `session` 中混用 **AI 语义模式** 与 **传统确定性代码**，也支持零模型依赖地沿用 Playwright 定位与页面控制写法。
 
 ## AI + 工程混合模式
 
@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | 固定登录、敏感密码 | `session.screen` + `Secret` | 0 Token、快且密码不出本地 |
 | 动态多步交互、易变 UI | `session.agent.act()` | 抗 DOM 改版，首次跑通后自动缓存 |
-| 精确数值、URL、像素回归 | `session.expect()` / `wait_for_url()` | 精确且**自动确认前置 AI 缓存落盘** |
-| 语义验收、页面信息提取 | `agent.assert_()` / `extract()` | 省去复杂 DOM 解析与文本正则 |
+| 精确数值、URL、像素回归 | `session.expect()` / `wait_for_url()` | 精确且**自动确认前置 AI 缓存落盘**（见 [断言与等待](/guide/assertions)） |
+| 语义验收、页面信息提取 | `agent.assert_()` / `extract()` | 省去复杂 DOM 解析与文本正则（见 [结构化提取](/guide/extraction)） |
 
 先看最简混合用法，再按需加入接口拦截、敏感参数和结构化提取：
 
@@ -75,8 +75,8 @@ with Web() as web, web.session(
     session.wait_for_url(re.compile(r"/checkout"))
     session.expect(session.screen.get_by_role("heading")).to_have_text("订单确认")
 
-    # 5. Pydantic 结构化提取并接 Python 断言
-    summary = session.agent.extract("提取商品名称与应付总金额", schema=OrderSummary)
+    # 5. Python 类型结构化提取并接确定性断言
+    summary = session.agent.extract("提取商品名称与应付总金额", OrderSummary)
     assert summary.total > 0
 ```
 
@@ -112,32 +112,9 @@ invoice.get_by_role("button", "Pay").click(timeout=4)
 session.expect(invoice.get_by_role("status")).to_have_text("Paid")
 ```
 
-## 确定性断言（兼作 AI 缓存确认门）
-
-以下断言自带自动重试，通过时同时确认前置的 `agent.act()` 录制：
-
-```python
-# 1. 标准断言（失败抛 AssertionFailed，支持 .not_ 否定）
-session.expect(screen.get_by_role("status")).to_have_text("已保存")
-session.expect(screen.get_by_text("加载中")).not_.to_be_visible()
-session.expect(session.page).to_have_url("https://your-app.example/dashboard")
-
-# 2. 软断言（累计失败，退出会话或调用 assert_no_soft_errors() 时统一抛出）
-session.expect_soft(screen.get_by_role("heading")).to_have_text("个人资料")
-session.expect_soft(screen.get_by_label("昵称")).to_have_value("Ada")
-session.assert_no_soft_errors()
-
-# 3. 通用轮询断言
-session.expect_poll(lambda: len(session.cookies()), timeout=5).to_equal(2)
-
-# 4. 视觉截图基线（自动遮罩密码框与敏感字段；刷新基线传 update=True）
-session.expect(session.screen).to_have_screenshot("baselines/profile.png", max_diff_ratio=0.01)
-
-# 5. 包装自定义断言（同样确认前置 AI 录制）
-session.verify(lambda: assert_order_created_in_db(order_id), label="订单已落库")
-```
-
-调用 `session.set_default_timeout(8.0)` 可统一调整当前会话的确定性操作默认超时（秒）。
+::: tip 确定性断言与超时
+`session.expect()`、软断言 `expect_soft()`、轮询断言 `expect_poll()`、截图基线与自定义 `session.verify()` 的完整用法见 [断言与等待](/guide/assertions)。调用 `session.set_default_timeout(8.0)` 可统一调整当前会话确定性定位与断言的默认超时（秒）。
+:::
 
 ## 页面控制
 

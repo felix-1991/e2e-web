@@ -61,9 +61,9 @@ executor = FunctionExecutor(decide)
 | --- | --- |
 | `session.agent.act(instruction, params)` | 多步自然语言操作，直到满足完成条件；经断言确认后自动缓存 |
 | `session.agent.act_once(instruction, params)` | 仅执行单个动作即返回，方便紧接确定性断言 |
-| `session.agent.wait_for(instruction, params)` | 等待异步状态；页面静止时不调用模型，变化时才判断 |
-| `session.agent.assert_(instruction, params)` | 自然语言语义断言；传 `explore=True` 支持长页滚动取证 |
-| `session.agent.extract(instruction, schema)` | 提取页面信息，默认返回 `str`，也支持 Pydantic 或 JSON Schema |
+| `session.agent.wait_for(instruction, params)` | 等待异步状态；页面静止时不调用模型（详见 [断言与等待](/guide/assertions)） |
+| `session.agent.assert_(instruction, params)` | 自然语言语义断言；`explore=True` 支持长页滚动（详见 [断言与等待](/guide/assertions)） |
+| `session.agent.extract(instruction, schema)` | 用 Python 类型提取结构化数据（详见 [结构化提取](/guide/extraction)） |
 | `session.agent.explore(goal)` | 按目标自主探索页面并收集问题发现（`ExploreResult`） |
 
 最简闭环只需几行：
@@ -75,58 +75,9 @@ session.agent.assert_("列表至少显示一条与 {query} 相关的结果", {"q
 title = session.agent.extract("提取第一条结果的标题")  # 默认返回 str
 ```
 
-需要检查长页面顶部和底部时，给 `assert_()` 加上 `explore=True` 自动滚动取证：
-
-```python
-session.agent.assert_("顶部显示「配送区域：华南」，底部页脚显示「配送总览结束」", explore=True)
-```
-
-## 数据提取：从默认 `str` 到复杂结构
-
-`session.agent.extract()` 按需求复杂度由浅入深使用，不必一开始就手写冗长的 JSON Schema：
-
-::: code-group
-
-```python [1. 默认文本（返回 str）]
-# 不传 schema 时，默认返回 str
-order_no = session.agent.extract("提取页面显示的订单编号")
-status = session.agent.extract("提取当前配送状态")
-```
-
-```python [2. 简洁基础类型]
-# 数值、布尔或简单列表，一行 JSON Schema 即可
-price = session.agent.extract("提取应付总金额", schema={"type": "number"})
-in_stock = session.agent.extract("当前商品是否有货", schema={"type": "boolean"})
-tags = session.agent.extract("提取全部商品标签", schema={"type": "array", "items": {"type": "string"}})
-```
-
-```python [3. 简洁结构化（Pydantic v2，推荐）]
-from pydantic import BaseModel
-
-
-class OrderSummary(BaseModel):
-    item: str
-    total: float
-
-
-# 直接传 Pydantic 模型类，返回校验后的模型实例
-summary = session.agent.extract("提取商品名称和应付总金额", schema=OrderSummary)
-print(summary.item, summary.total)
-```
-
-```python [4. 复杂嵌套结构（JSON Schema）]
-result_schema = {
-    "type": "array",
-    "maxItems": 3,
-    "items": {
-        "type": "object",
-        "properties": {"title": {"type": "string"}, "url": {"type": "string"}},
-        "required": ["title", "url"],
-    },
-}
-items = session.agent.extract("提取前三条搜索结果", schema=result_schema)
-```
-
+::: tip 专题指南
+- 长页面滚动断言、等待节流与确定性断言配合见 [断言与等待](/guide/assertions)。
+- 原生类型、`@dataclass`、`TypedDict`、Pydantic、`T | None` 与约束校验见 [结构化提取](/guide/extraction)。
 :::
 
 ## 完整端到端示例（含缓存、证据与嵌套提取）
