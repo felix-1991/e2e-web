@@ -19,22 +19,28 @@
 
 需要 Python 3.11 或更新版本和 Playwright 1.51 或更新版本。安装 SDK 时会自动安装兼容的 Playwright。发行包名称为 `e2e-web`，Python 导入名称为 `e2e_web`。
 
-### 从源码安装
+### 安装
 
-<!-- #region install-from-source -->
-先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，再运行以下命令。
+<!-- #region install -->
+先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，再直接安装已发布的 `e2e-web` 包：
 
 ```bash
-git clone https://github.com/felix-1991/e2e-web.git
-cd e2e-web
+# 在 uv 项目中添加依赖
+uv add e2e-web
+uv run playwright install chromium
+```
+
+或在独立虚拟环境中安装：
+
+```bash
 uv venv --python '>=3.11'
 source .venv/bin/activate
-uv pip install -e '.[test]'
+uv pip install e2e-web
 python -m playwright install chromium
 ```
-<!-- #endregion install-from-source -->
+<!-- #endregion install -->
 
-Windows PowerShell 使用 `.\.venv\Scripts\Activate.ps1` 激活虚拟环境。安装完成后可运行 `python -c "from e2e_web import Web; print(Web().doctor())"` 验证浏览器就绪。
+Windows PowerShell 使用 `.\.venv\Scripts\Activate.ps1` 激活虚拟环境。按需附带可选依赖可安装 `e2e-web[test]`（含 `pytest`）或 `e2e-web[state]`（支持 `SessionState.export()` 加密导出）。安装完成后可运行 `uv run python -c "from e2e_web import Web; print(Web().doctor())"`（或激活 `.venv` 后运行 `python -c "from e2e_web import Web; print(Web().doctor())"`）验证浏览器就绪。
 
 ### 运行第一个浏览器操作
 
@@ -54,7 +60,7 @@ print("浏览器操作通过")
 ```
 <!-- #endregion quickstart-example -->
 
-运行 `python quickstart.py`，终端会输出「浏览器操作通过」。把 `Web()` 改为 `Web(headless=False)` 可观察浏览器中的实时操作；更多用法见 [快速开始](docs/guide/quickstart.md)、[定位与页面控制](docs/guide/locators.md) 和 [断言与等待](docs/guide/assertions.md)。
+运行 `uv run python quickstart.py`（已激活 `.venv` 时可直接 `python quickstart.py`），终端会输出「浏览器操作通过」。把 `Web()` 改为 `Web(headless=False)` 可观察浏览器中的实时操作；更多用法见 [快速开始](docs/guide/quickstart.md)、[定位与页面控制](docs/guide/locators.md) 和 [断言与等待](docs/guide/assertions.md)。
 
 ## 用自然语言操作页面
 
@@ -71,7 +77,7 @@ E2E_MODEL_API_KEY=your-api-key
 ```
 <!-- #endregion agent-environment -->
 
-将以下代码保存为 `search.py`，在同一目录执行 `python search.py`。示例会驱动页面完成搜索、等待列表渲染、执行语义断言（同时确认录制写入 `.e2e/cache`），最后按 JSON Schema 提取结果并将步骤轨迹写入 `.e2e/evidence/search/steps.json`：
+将以下代码保存为 `search.py`，在同一目录执行 `uv run python search.py`（已激活 `.venv` 时可直接 `python search.py`）。示例会驱动页面完成搜索、等待列表渲染、执行语义断言（同时确认录制写入 `.e2e/cache`），最后按 JSON Schema 提取结果并将步骤轨迹写入 `.e2e/evidence/search/steps.json`：
 
 <!-- #region agent-search-example -->
 ```python
@@ -164,11 +170,11 @@ npm run docs:dev
 
 ## 运行项目测试
 
-在已从源码安装测试依赖的环境中执行：
+在仓库根目录执行：
 
 ```bash
-python -m pytest -q -m "not browser"
-E2E_WEB_BROWSER_TESTS=1 python -m pytest -q
+uv run --extra test pytest -q -m "not browser"
+E2E_WEB_BROWSER_TESTS=1 uv run --extra test pytest -q
 ```
 
 第二条命令启用 Chromium 集成测试，覆盖本页的表单与自然语言站内搜索示例（搜索示例使用本地模拟模型服务）。

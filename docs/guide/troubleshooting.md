@@ -49,8 +49,8 @@ python -c "from e2e_web import Web; print(Web().doctor())"
 
 ## 环境与安装
 
-- **`No module named 'e2e_web'`**：确认已激活 `.venv`（包名 `e2e-web`，导入名 `e2e_web`）。
-- **找不到 Chromium**：运行 `python -m playwright install chromium`（Linux 加 `--with-deps`），或设 `E2E_CHROMIUM_EXECUTABLE`。
+- **`No module named 'e2e_web'`**：确认已通过 `uv run` 执行或已激活 `.venv`（包名 `e2e-web`，导入名 `e2e_web`）。
+- **找不到 Chromium**：运行 `uv run playwright install chromium`（或激活 `.venv` 后运行 `python -m playwright install chromium`，Linux 加 `--with-deps`），或设 `E2E_CHROMIUM_EXECUTABLE`。
 - **看不到窗口**：传 `Web(headless=False)` 或 `.env` 设 `E2E_HEADLESS=false`。
 
 ## 快速调试三步

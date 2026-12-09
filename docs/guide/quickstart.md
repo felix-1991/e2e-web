@@ -4,48 +4,42 @@
 
 ## 安装
 
+先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)，再直接安装已发布的 `e2e-web` 包：
+
 ::: code-group
 
-```bash [macOS / Linux (uv)]
-git clone https://github.com/felix-1991/e2e-web.git
-cd e2e-web
+```bash [uv 项目（推荐）]
+uv add e2e-web
+uv run playwright install chromium
+```
+
+```bash [macOS / Linux (uv venv)]
 uv venv --python '>=3.11'
 source .venv/bin/activate
-uv pip install -e '.[test]'
+uv pip install e2e-web
 python -m playwright install chromium
 ```
 
-```powershell [Windows PowerShell (uv)]
-git clone https://github.com/felix-1991/e2e-web.git
-cd e2e-web
+```powershell [Windows PowerShell (uv venv)]
 uv venv --python '>=3.11'
 .\.venv\Scripts\Activate.ps1
-uv pip install -e '.[test]'
-python -m playwright install chromium
-```
-
-```bash [pip]
-git clone https://github.com/felix-1991/e2e-web.git
-cd e2e-web
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[test]'
+uv pip install e2e-web
 python -m playwright install chromium
 ```
 
 :::
 
 ::: tip 可选依赖
-`.[test]` 附带 `pytest`；需要加密导出登录态（`SessionState.export()`）时安装 `.[state]`；Linux 缺图形库运行 `python -m playwright install --with-deps chromium`。
+需要附带 `pytest` 时安装 `e2e-web[test]`（如 `uv add 'e2e-web[test]'` 或 `uv pip install 'e2e-web[test]'`）；需要加密导出登录态（`SessionState.export()`）时安装 `e2e-web[state]`；Linux 缺图形库运行 `uv run playwright install --with-deps chromium`（或激活 `.venv` 后运行 `python -m playwright install --with-deps chromium`）。
 :::
 
 验证浏览器环境：
 
 ```bash
-python -c "from e2e_web import Web; print(Web().doctor())"
+uv run python -c "from e2e_web import Web; print(Web().doctor())"
 ```
 
-看到 `status='pass'` 即可继续。
+如果使用 `uv venv` 并已激活 `.venv`，也可直接执行 `python -c "from e2e_web import Web; print(Web().doctor())"`。看到 `status='pass'` 即可继续。
 
 ## 运行第一个 AI 语义用例
 
@@ -67,7 +61,7 @@ E2E_MODEL_API_KEY=your-api-key
 
 :::
 
-保存为 `quickstart_ai.py` 并运行 `python quickstart_ai.py`（本地 HTML，不依赖外网）：
+保存为 `quickstart_ai.py` 并运行 `uv run python quickstart_ai.py`（已激活 `.venv` 时可直接 `python quickstart_ai.py`，本地 HTML，不依赖外网）：
 
 ```python
 from e2e_web import DeepSeekExecutor, Web
