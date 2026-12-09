@@ -30,7 +30,7 @@ export default defineConfig({
       },
       { text: 'SDK 参考', link: '/usage', activeMatch: '^/usage' },
       {
-        text: 'v0.3.0',
+        text: 'v0.4.0',
         items: [
           { text: '可运行示例', link: `${repository}/blob/main/examples/README.md` },
           { text: '能力对照', link: `${repository}/blob/main/ALIGNMENT.md` },
